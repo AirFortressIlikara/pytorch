@@ -624,9 +624,9 @@ class _FusedHorizontalProj(torch.nn.Module):
                 outs.append(o)
             return tuple(outs)
         key = (
-            tuple((t.data_ptr(), t.device) for t in ws)
-            + tuple((t.data_ptr(), t.device) for t in ss)
-            + (tuple((t.data_ptr(), t.device) for t in bs) if bs is not None else ())
+            tuple((t.data_ptr(), t.device, t._version) for t in ws)
+            + tuple((t.data_ptr(), t.device, t._version) for t in ss)
+            + (tuple((t.data_ptr(), t.device, t._version) for t in bs) if bs is not None else ())
         )
         c = self._cache
         if c is None or c[0] != key:
@@ -722,15 +722,20 @@ def _fuse_horizontal_projections(gm: fx.GraphModule) -> int:
     for (kind, _x_root, _k_spec, group_size), items in groups.items():
         if len(items) < 2:
             continue
-        # Ensure all weight/scale (and bias if fused) nodes dominate the anchor (first projection).
         anchor_node = items[0][0]
         anchor_x2d = items[0][1]
-        anchor_pos = node_order[anchor_node]
-        if any(node_order[w] >= anchor_pos or node_order[s] >= anchor_pos for _, _, w, s, _, _ in items):
-            continue
+        # The fused call has to see every weight, so it is inserted after the LAST
+        # of them, not after the first projection.  A real graph interleaves
+        # (w1, s1, proj1, w2, s2, proj2); requiring every weight to precede the
+        # anchor refused exactly that shape, which is why this pass never fired on
+        # a two-projection module (hproj=0 with both nodes matching).
+        last = anchor_node
+        for _mm, x_node, w, s, ba, bn in items:
+            for cand in (x_node, w, s) + ((bn,) if bn is not None else ()):
+                if node_order[cand] > node_order[last]:
+                    last = cand
         fuse_bias = all(
-            ba is not None and bn is not None and node_order[bn] < anchor_pos
-            for _, _, _, _, ba, bn in items
+            ba is not None and bn is not None for _, _, _, _, ba, bn in items
         )
         ws = [w for _, _, w, _, _, _ in items]
         ss = [s for _, _, _, s, _, _ in items]
@@ -742,7 +747,7 @@ def _fuse_horizontal_projections(gm: fx.GraphModule) -> int:
             mod_name = f"_lggpu_hproj_{fused_groups}"
         gm.add_module(mod_name, _FusedHorizontalProj(kind, len(items), fuse_bias, group_size))
 
-        with graph.inserting_after(anchor_node):
+        with graph.inserting_after(last):
             fused_call = graph.call_module(mod_name, args=(anchor_x2d, *ws, *ss, *bs))
         with graph.inserting_after(fused_call):
             for i, (mm_node, _, _, _, bias_add_node, _) in enumerate(items):
