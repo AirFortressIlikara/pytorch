@@ -1108,6 +1108,22 @@ inline void LggpuSyncBeforeHostRead() {
   if (Cfg().defer || Cfg().async || lggpu_kcd_async_mode())
     lggpu_torch_synchronize();
 }
+// Narrower gate for a dying BO: under async the queue only has to be drained if
+// some still-armed dispatch actually names this allocation, which is what its
+// argument pages answer.  Deferred elementwise bitmaps arm no slot of their own,
+// so they keep the unconditional drain.
+inline bool LggpuBoFreeNeedsDrain(const BoCtx* bo) {
+  if (bo == nullptr)
+    return false;
+  if (Cfg().defer)
+    return true;
+  if (!(Cfg().async || lggpu_kcd_async_mode()))
+    return false;
+  const uint64_t va = bo->va, cpu = reinterpret_cast<uint64_t>(bo->cpu);
+  const uint64_t n = static_cast<uint64_t>(bo->size);
+  return lggpu_kcd_launch_bo_in_flight(va, va + n) != 0 ||
+      lggpu_kcd_launch_bo_in_flight(cpu, cpu + n) != 0;
+}
 struct LggpuAllocator final : c10::Allocator {
   c10::DataPtr allocate(size_t n) override {
     const c10::Device dev_pe(c10::DeviceType::PrivateUse1, 0);
@@ -1139,8 +1155,10 @@ struct LggpuAllocator final : c10::Allocator {
     // Under async/deferred mode a dispatch that writes this BO may still be
     // queued; returning it to the pool would let the next allocation claim the
     // same VA while the old kernel is still running (the MoE pack UAF).  Drain
-    // before the BO becomes reusable.
-    LggpuSyncBeforeHostRead();
+    // only when a still-armed dispatch names this allocation -- draining on
+    // every free serialised async mode (8 tiny adds took 265 ms).
+    if (LggpuBoFreeNeedsDrain(bo))
+      lggpu_torch_synchronize();
     InvalidateGemv7PacksForBo(bo);
     g_pool.free_ctx(bo);
   }

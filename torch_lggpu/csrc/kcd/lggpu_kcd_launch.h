@@ -140,6 +140,10 @@ int lggpu_kcd_launch_wait_slot(unsigned slot);
 /* True when LGGPU_KCD_ASYNC=1 asked for submit-without-wait.  Cached; the
  * caller uses it to decide whether a host-side read needs a wait first. */
 bool lggpu_kcd_async_mode(void);
+/* Does any dispatch that could still be running reference [lo, hi)?  Scans the
+ * argument pages of the armed ring slots; a raw submission anywhere since the
+ * last full sync makes the answer "yes" because its kernarg is not ours. */
+int lggpu_kcd_launch_bo_in_flight(uint64_t lo, uint64_t hi);
 /* Wait for the dispatch armed on the current slot, if it has not retired yet.
  * Returns 0 when nothing is in flight; cheap on the synchronous path because a
  * completed slot is recognised without touching the clock. */
