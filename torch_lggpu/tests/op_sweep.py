@@ -457,6 +457,62 @@ def fused_ops():
         return dev, torch.nn.functional.scaled_dot_product_attention(q, kf, vf)
     case("torch_lggpu.gqa_attention fp16 kv", f_gqa_f16kv, 1e-4)
 
+    def f_u4_dx():
+        # No independent dequantiser in this tree, so the forward is the oracle:
+        # weight_int4pack_mm(eye(k), w, s) returns W^T, and dx must equal dy @ W.
+        # That is the contract a user calls (forward and its dx on the same
+        # packed weight), even though it cannot catch a wrong W shared by both.
+        n, k, g = 4, 8, 2
+        w = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8)
+        s = torch.rand(n, k // g) + 0.1
+        dy = torch.randn(3, n)
+        eye = torch.eye(k)
+        w_t = torch.ops.torch_lggpu.weight_int4pack_mm(
+            eye.to("lggpu"), w.to("lggpu"), s.to("lggpu"), g
+        ).cpu()
+        w_f = w_t.t()  # dequantised [n, k]
+        dev = torch.ops.torch_lggpu.weight_int4pack_dx(
+            dy.to("lggpu"), w.to("lggpu"), s.to("lggpu"), g
+        ).cpu()
+        return dev, dy @ w_f
+    case("torch_lggpu.weight_int4pack_dx", f_u4_dx, 1e-5)
+
+    def pack_in_place_refresh():
+        """pack_in_place_ permutes the weight into its own BO; GEMV must not move.
+
+        The device arm has to be on for the permutation to mean anything (the
+        host path reads the raw layout), and Cfg() is read once per process, so
+        this runs a child interpreter rather than switching the parent.
+        """
+        import os
+        import subprocess
+        import sys
+
+        code = r"""
+import torch, torch_lggpu
+n, k = 256, 1024
+torch.manual_seed(0)
+w = torch.randint(-8, 8, (n, k), dtype=torch.int8)
+x = torch.randn(1, k)
+s = torch.rand(n)
+wd = w.to("lggpu")
+y1 = torch._weight_int8pack_mm(x.to("lggpu"), wd, s.to("lggpu")).cpu()
+ref = x @ (w.float() * s[:, None]).T
+torch.ops.torch_lggpu.pack_in_place_(wd)
+y2 = torch._weight_int8pack_mm(x.to("lggpu"), wd, s.to("lggpu")).cpu()
+rel = float((y2 - ref).abs().max()) / (float(ref.abs().max()) + 1e-12)
+rel1 = float((y1 - ref).abs().max()) / (float(ref.abs().max()) + 1e-12)
+print(f"RESULT first={rel1:.3e} packed={rel:.3e}")
+raise SystemExit(0 if rel <= 1e-4 else 1)
+"""
+        env = dict(os.environ)
+        env["LGGPU_TORCH_GEMV"] = "1"
+        r = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=300
+        )
+        return r.returncode == 0
+    check("torch_lggpu.pack_in_place_ keeps GEMV", pack_in_place_refresh)
+
     def moe_inplace_vs_fresh():
         """A rewritten expert must not be served from the pack cache.
 
