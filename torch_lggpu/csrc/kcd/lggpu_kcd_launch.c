@@ -544,6 +544,37 @@ bool lggpu_kcd_async_mode(void) {
   return cached != 0;
 }
 
+/* Raw submissions carry a stream we did not build, so their kernargs are not in
+ * our argument pages and cannot be scanned.  Count them and let the caller fall
+ * back to "assume everything is in flight" until the next full sync. */
+static unsigned long g_raw_submits;
+
+int lggpu_kcd_launch_bo_in_flight(uint64_t lo, uint64_t hi) {
+  if (g_raw_submits != 0ul)
+    return 1;
+  if (hi <= lo)
+    hi = lo + 1u;
+  const uint64_t armed = launch_arm_value();
+  for (unsigned s = 0; s < LGGPU_KCD_RING_SLOTS; ++s) {
+    volatile uint64_t* c = g_completion[s];
+    if (c == NULL)
+      continue;
+    /* Acquire load: a slot whose word left the arm value has retired. */
+    if (__atomic_load_n(c, __ATOMIC_ACQUIRE) != armed)
+      continue;
+    const uint8_t* base = (const uint8_t*)karg_cpu_slot(s);
+    if (base == NULL)
+      continue;
+    for (unsigned off = 0; off + 8u <= 8192u; off += 8u) {
+      uint64_t v;
+      memcpy(&v, base + off, sizeof v);
+      if (v >= lo && v < hi)
+        return 1;
+    }
+  }
+  return 0;
+}
+
 int lggpu_kcd_launch_sync(void) {
   if (g_failed)
     return -EIO;
@@ -563,6 +594,8 @@ int lggpu_kcd_launch_sync(void) {
   /* Even when everything had already retired, order the GPU's writes before
    * the caller's host reads on a weakly ordered machine. */
   atomic_thread_fence(memory_order_seq_cst);
+  /* Nothing we know how to track can still be reading a BO after this. */
+  g_raw_submits = 0;
   return 0;
 }
 
@@ -1190,6 +1223,7 @@ int lggpu_kcd_launch_submit_raw(const uint32_t* stream, uint32_t ndwords) {
   const int rc = lggpu_kcd_submit_mcs(&g_dev, &g_q, stream, ndwords);
   if (rc)
     return rc;
+  ++g_raw_submits;
   if (lggpu_kcd_poll_consumed(
           g_q.rptr_cpu, g_q.pending_wptr, launch_poll_spins(), launch_pause))
     return -ETIMEDOUT;
