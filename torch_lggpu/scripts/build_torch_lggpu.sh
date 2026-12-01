@@ -66,9 +66,19 @@ CFLAGS_TU="-O1 -std=c++20 -fPIC -fopenmp -Wall -Wextra \
 # script, is newer than the gch.
 PCH_SHIM=$OBJ/lggpu_pch.h
 printf '#include "lggpu_backend.h"\n' > "$PCH_SHIM"
+# The gch is only valid for one (PYTORCH_SRC, PYTORCH_BUILD) pair: the headers
+# it baked are that tree's, so switching upstreams inside one OUT/OBJ directory
+# used to reuse it silently.  The key file is rewritten only when the pair
+# changes, so its mtime is a real "the tree moved" signal.
+PCH_KEY="$SRC|$B"
+PCH_STAMP=$OBJ/pch.key
+if [ ! -f "$PCH_STAMP" ] || [ "$(cat "$PCH_STAMP")" != "$PCH_KEY" ]; then
+  printf '%s\n' "$PCH_KEY" > "$PCH_STAMP"
+fi
 if [ ! -f "$PCH_SHIM.gch" ] ||
    [ -n "$(find "$EXT/csrc" "$KCD" -name '*.h' -newer "$PCH_SHIM.gch" -print -quit)" ] ||
-   [ "$0" -nt "$PCH_SHIM.gch" ]; then
+   [ "$0" -nt "$PCH_SHIM.gch" ] ||
+   [ "$PCH_STAMP" -nt "$PCH_SHIM.gch" ]; then
   if ! "$CXX" $CFLAGS_TU -x c++-header "$PCH_SHIM" -o "$PCH_SHIM.gch" 2> "$OBJ/lggpu_pch.log"; then
     cat "$OBJ/lggpu_pch.log" >&2
     exit 1
@@ -128,7 +138,7 @@ ours=$(wc -l < "$OBJ/ours.txt" | tr -d ' ')
 limit=$(awk '!/^#/ && NF {print $1; exit}' "$WARN_BASELINE" 2>/dev/null || echo 0)
 limit=${limit:-0}
 if [ "$ours" -gt "$limit" ]; then
-  echo "lggpu: $ours warnings from our sources, baseline is $limit (see $OBJ/ours.log)" >&2
+  echo "lggpu: $ours warnings from our sources, baseline is $limit (see $OBJ/ours.txt)" >&2
   exit 1
 fi
 # Stage the .lgb images next to the extension when a directory is given.  This
@@ -137,10 +147,23 @@ fi
 # pkg/kernels for the release wheel.  Replace rather than merge: a wheel must
 # not carry images left over from an earlier staging run.  MANIFEST records the
 # name and md5 of exactly what this build staged.
+if [ -n "${KERNEL_DIR:-}" ] && [ ! -d "$KERNEL_DIR" ]; then
+  echo "lggpu: KERNEL_DIR=$KERNEL_DIR is not a directory; no images are staged" >&2
+fi
 if [ -n "${KERNEL_DIR:-}" ] && [ -d "$KERNEL_DIR" ]; then
+  kern_src=$(cd "$KERNEL_DIR" && pwd)
+  # Staging into the directory we are about to wipe deletes the source set (it
+  # happened: KERNEL_DIR=$OUT/kernels removed all 135 images, and the run
+  # reported "count: 0" as if the source had been empty).
+  abs_out=$(cd "$OUT" 2>/dev/null && pwd || printf '%s' "$OUT")
+  case "$kern_src/" in
+    "$abs_out"/*)
+      echo "lggpu: KERNEL_DIR=$kern_src is inside OUT=$abs_out; refusing to wipe it" >&2
+      exit 1
+      ;;
+  esac
   rm -rf "$OUT/kernels"
   mkdir -p "$OUT/kernels"
-  kern_src=$(cd "$KERNEL_DIR" && pwd)
   so_md5=$(md5sum "$OUT/_C.so" | cut -d' ' -f1)
   # The packaged MANIFEST must be deterministic: no timestamps and no build
   # paths, or two builds of the same sources produce different wheels and the
@@ -148,12 +171,43 @@ if [ -n "${KERNEL_DIR:-}" ] && [ -d "$KERNEL_DIR" ]; then
   # image set; the human-readable provenance goes to $OBJ/kernels.provenance.
   printf '# so_md5: %s\n' "$so_md5" > "$OUT/kernels/MANIFEST"
   n=0
+  skipped=0
   for k in "$KERNEL_DIR"/*.lgb; do
     [ -e "$k" ] || continue
+    kn=$(basename "$k")
+    # The image directory also holds probes, deliberately-wrong controls and
+    # refuted variants (49 of 135 in the deployed set).  Staging all of them put
+    # gemv_p_wrong_*.lgb and gfb_p*.lgb into the wheel; only the families the
+    # backend can actually name are shipped.  LGGPU_ALLOW_ALL_KERNELS=1 stages
+    # everything again (a control run that selects an image through an
+    # LGGPU_TORCH_*_IMAGE override).
+    if [ "${LGGPU_ALLOW_ALL_KERNELS:-0}" != "1" ]; then
+      case "$kn" in
+        *_probe*|*_dbg*|*_wrong*|*_bisect*|gfb_p*)
+          skipped=$((skipped + 1)); continue ;;
+        # ABI-4 image (the runtime rejects it) and the refuted four-operator
+        # elementwise image: both are in the directory but never loadable.
+        add_f32.lgb|ew_f32_tk.lgb)
+          skipped=$((skipped + 1)); continue ;;
+      esac
+      case "$kn" in
+        add_f32_tk.lgb|mul_f32_tk.lgb|relu_f32_tk.lgb|sub_f32_tk.lgb)
+          ;;
+        mm_i8.lgb|mm_w8_f32.lgb|gemm32_*.lgb|fgemm32_*.lgb|gemv_f32_b_*.lgb)
+          ;;
+        gemv_i8_f32_v*.lgb|gemv_i4_f32_v*.lgb|ew_add_f32.lgb)
+          ;;
+        *)
+          skipped=$((skipped + 1)); continue ;;
+      esac
+    fi
     cp -f "$k" "$OUT/kernels/"
-    printf '%s  %s\n' "$(md5sum "$k" | cut -d' ' -f1)" "$(basename "$k")" >> "$OUT/kernels/MANIFEST"
+    printf '%s  %s\n' "$(md5sum "$k" | cut -d' ' -f1)" "$kn" >> "$OUT/kernels/MANIFEST"
     n=$((n + 1))
   done
+  if [ "$skipped" -ne 0 ]; then
+    echo "lggpu: staged $n image(s), skipped $skipped non-production .lgb (LGGPU_ALLOW_ALL_KERNELS=1 keeps them)" >&2
+  fi
   # set_md5 is the byte-sorted (LC_ALL=C) hash of the image lines, so it does not
   # depend on the caller's locale; it identifies the exact image set.
   set_md5=$(grep -v '^#' "$OUT/kernels/MANIFEST" | LC_ALL=C sort | md5sum | cut -d' ' -f1)

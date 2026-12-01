@@ -1,4 +1,4 @@
-# CMake toolchain file for cross-compiling PyTorch 2.15 for LoongArch64 (LG200 / 2K3000)
+# CMake toolchain file for cross-compiling PyTorch for LoongArch64 (LG200 / 2K3000)
 # Usage:
 #   cmake -S . -B build-loongarch64 \
 #     -DCMAKE_TOOLCHAIN_FILE=cmake/LoongArch64Toolchain.cmake \

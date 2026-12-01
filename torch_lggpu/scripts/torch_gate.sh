@@ -98,7 +98,9 @@ run() {
   rc=$?
   # The driver prints KCD completion chatter on success; strip it so the logs are
   # readable, but keep everything else (a real error must stay visible).
-  grep -vE 'LGGPU_KCD|KERNARG|Error in cpuinfo|pool up|image loaded|cannot open' \
+  # 'cannot open' is NOT filtered: it is the loader's only report for a missing
+  # _C.so or .lgb, which is exactly what this gate exists to catch.
+  grep -vE 'LGGPU_KCD|KERNARG|Error in cpuinfo|pool up|image loaded' \
     "$OUT/$tag.log" > "$OUT/$tag.clean" 2>/dev/null
   return $rc
 }
