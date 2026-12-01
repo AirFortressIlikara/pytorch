@@ -108,6 +108,19 @@ bool async_submit_mode() {
   return Cfg().async;
 }
 
+void lggpu_torch_synchronize() {
+  /* Deferred elementwise bitmaps first: those dispatches never armed a slot of
+   * their own, so the launch wait below cannot cover them. */
+  const int pending = device_flush();
+  TORCH_CHECK(
+      pending == 0,
+      "torch_lggpu: ",
+      pending,
+      " deferred dispatch(es) did not complete");
+  const int rc = lggpu_kcd_launch_sync();
+  TORCH_CHECK(rc == 0, "torch_lggpu: synchronize failed (", rc, ")");
+}
+
 int launch_submit_or_run(const lggpu_kcd_launch_spec* spec) {
   // Which kernarg slot the launch uses.  ABI 5 images are compiled against the
   // address of slot 0 and are patched per slot; ABI 6 images read the page out

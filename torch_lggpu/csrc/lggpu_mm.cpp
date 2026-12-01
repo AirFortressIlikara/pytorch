@@ -341,13 +341,10 @@ at::Tensor mm_tensor(const at::Tensor& self, const at::Tensor& mat2) {
     const int64_t m = self.size(0), k = self.size(1), n = mat2.size(1);
     const int64_t m_pad = ((m + 63) / 64) * 64;
     if (m >= 64 && (n % 64) == 0 && device_preferred_fp32_gemm(m_pad, k, n)) {
-      const BoCtx* a =
-          static_cast<const BoCtx*>(self.storage().data_ptr().get_context());
-      const BoCtx* b =
-          static_cast<const BoCtx*>(mat2.storage().data_ptr().get_context());
+      const BoCtx* a = BoOf(self);
+      const BoCtx* b = BoOf(mat2);
       at::Tensor out = at::empty({m, n}, self.options());
-      const BoCtx* o =
-          static_cast<const BoCtx*>(out.storage().data_ptr().get_context());
+      const BoCtx* o = BoOf(out);
       if (a != nullptr && b != nullptr && o != nullptr) {
         // storage_offset is honoured here even though the GEMV path still
         // ignores it: this is new code, and a column view of a device tensor is
@@ -420,16 +417,23 @@ at::Tensor addmm_tensor(
   const bool simple = beta.toDouble() == 1.0 && alpha.toDouble() == 1.0;
   if (simple && self.is_privateuseone() && mat1.is_privateuseone() &&
       mat2.is_privateuseone() && self.scalar_type() == at::kFloat &&
-      self.is_contiguous() && self.dim() <= 2) {
+      mat1.scalar_type() == at::kFloat && mat2.scalar_type() == at::kFloat &&
+      self.is_contiguous() && self.dim() <= 2 && mat1.dim() == 2 &&
+      mat2.dim() == 2) {
     const int64_t m = mat1.size(0), n = mat2.size(1);
-    const bool bias_ok =
-        (self.numel() == m * n) || (self.dim() == 1 && self.size(0) == n);
-    if (bias_ok) {
+    // Shapes, not element counts: a [n, m] bias has the same numel as [m, n]
+    // and used to be accepted, then read flat.  The float* aliasing below also
+    // assumes a fp32 product, which is why the two dtypes are checked above.
+    const bool bias_row = self.dim() == 1 && self.size(0) == n;
+    const bool bias_full =
+        self.dim() == 2 && self.size(0) == m && self.size(1) == n;
+    if (bias_row || bias_full) {
       at::Tensor out = at::mm(mat1, mat2);
-      const BoCtx* o =
-          static_cast<const BoCtx*>(out.storage().data_ptr().get_context());
-      const BoCtx* bp =
-          static_cast<const BoCtx*>(self.storage().data_ptr().get_context());
+      // The bias add below writes the product's host mapping; under async the
+      // dispatch that produced it may still be running.
+      LggpuSyncBeforeHostRead();
+      const BoCtx* o = BoOf(out);
+      const BoCtx* bp = BoOf(self);
       // out came from mm: either the device kernel wrote it, or mm's own host
       // fallback produced it device-side.  Either way its mapping is
       // consistent.
@@ -437,7 +441,7 @@ at::Tensor addmm_tensor(
         float* cp = static_cast<float*>(o->cpu) + out.storage_offset();
         const float* bias =
             static_cast<const float*>(bp->cpu) + self.storage_offset();
-        if (self.numel() == m * n) {
+        if (bias_full) {
           for (int64_t i = 0; i < m * n; ++i)
             cp[i] += bias[i];
         } else {
@@ -473,14 +477,10 @@ at::Tensor weight_int8pack_mm_tensor(
   if (ok) {
     const int64_t m = self.size(0), k = self.size(1), n = mat2.size(0);
     at::Tensor out = at::empty({m, n}, self.options());
-    const BoCtx* a =
-        static_cast<const BoCtx*>(self.storage().data_ptr().get_context());
-    const BoCtx* w =
-        static_cast<const BoCtx*>(mat2.storage().data_ptr().get_context());
-    const BoCtx* o =
-        static_cast<const BoCtx*>(out.storage().data_ptr().get_context());
-    const BoCtx* s =
-        static_cast<const BoCtx*>(scales.storage().data_ptr().get_context());
+    const BoCtx* a = BoOf(self);
+    const BoCtx* w = BoOf(mat2);
+    const BoCtx* o = BoOf(out);
+    const BoCtx* s = BoOf(scales);
     if (a != nullptr && w != nullptr && o != nullptr && s != nullptr) {
       // Element offsets, not just base pointers.  The device paths below walk
       // these buffers directly, and a ROW-SLICED weight (a view with
@@ -658,12 +658,9 @@ at::Tensor int_mm_tensor(const at::Tensor& self, const at::Tensor& mat2) {
     // they have m % 64 != 0.
     if (device_preferred_int8_gemm(m, k, n)) {
       at::Tensor out = at::zeros({m, n}, self.options().dtype(at::kInt));
-      const BoCtx* a =
-          static_cast<const BoCtx*>(self.storage().data_ptr().get_context());
-      const BoCtx* b =
-          static_cast<const BoCtx*>(mat2.storage().data_ptr().get_context());
-      const BoCtx* o =
-          static_cast<const BoCtx*>(out.storage().data_ptr().get_context());
+      const BoCtx* a = BoOf(self);
+      const BoCtx* b = BoOf(mat2);
+      const BoCtx* o = BoOf(out);
       if (a != nullptr && b != nullptr && o != nullptr) {
         // Element offsets for the same reason as _weight_int8pack_mm: a row- or
         // column-sliced int8 operand is contiguous and legal, and the packers

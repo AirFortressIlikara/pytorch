@@ -185,7 +185,10 @@ bool LaunchGemm32Prefill(
       spec.kernarg_size = static_cast<uint32_t>(kernarg.size());
       spec.grid[0] = geom.grid;
 
-      if (!Cfg().no_patch) {
+      // ABI 6 images read A/B from their argument record; dwords 2/4/6/8 are
+      // an opcode immediate and a whole instruction there, so patching them
+      // corrupts the kernel (see the same guard in lggpu_mm.cpp).
+      if (!Cfg().no_patch && img.version < 6) {
         uint32_t* code = static_cast<uint32_t*>(img.code_bo->cpu);
         code[2] = static_cast<uint32_t>(g_g32.a[0]->va);
         code[4] = static_cast<uint32_t>(g_g32.a[0]->va >> 32);
@@ -405,7 +408,10 @@ bool LaunchGemm32PrefillQ4(
       spec.kernarg_size = static_cast<uint32_t>(kernarg.size());
       spec.grid[0] = geom.grid;
 
-      if (!Cfg().no_patch) {
+      // ABI 6 images read A/B from their argument record; dwords 2/4/6/8 are
+      // an opcode immediate and a whole instruction there, so patching them
+      // corrupts the kernel (see the same guard in lggpu_mm.cpp).
+      if (!Cfg().no_patch && img.version < 6) {
         uint32_t* code = static_cast<uint32_t*>(code_bo->cpu);
         code[2] = static_cast<uint32_t>(g_g32.a[cur]->va);
         code[4] = static_cast<uint32_t>(g_g32.a[cur]->va >> 32);
@@ -725,7 +731,10 @@ bool LaunchGemm32DxQ4(
       spec.kernarg_size = static_cast<uint32_t>(kernarg.size());
       spec.grid[0] = geom.grid;
 
-      if (!Cfg().no_patch) {
+      // ABI 6 images read A/B from their argument record; dwords 2/4/6/8 are
+      // an opcode immediate and a whole instruction there, so patching them
+      // corrupts the kernel (see the same guard in lggpu_mm.cpp).
+      if (!Cfg().no_patch && img.version < 6) {
         uint32_t* code = static_cast<uint32_t*>(code_bo->cpu);
         code[2] = static_cast<uint32_t>(g_g32.a[cur]->va);
         code[4] = static_cast<uint32_t>(g_g32.a[cur]->va >> 32);
@@ -1055,7 +1064,10 @@ bool LaunchGemm32DxI8(
       spec.kernarg_size = static_cast<uint32_t>(kernarg.size());
       spec.grid[0] = geom.grid;
 
-      if (!Cfg().no_patch) {
+      // ABI 6 images read A/B from their argument record; dwords 2/4/6/8 are
+      // an opcode immediate and a whole instruction there, so patching them
+      // corrupts the kernel (see the same guard in lggpu_mm.cpp).
+      if (!Cfg().no_patch && img.version < 6) {
         uint32_t* code = static_cast<uint32_t*>(code_bo->cpu);
         code[2] = static_cast<uint32_t>(g_g32.a[cur]->va);
         code[4] = static_cast<uint32_t>(g_g32.a[cur]->va >> 32);
