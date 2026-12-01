@@ -537,6 +537,35 @@ int lggpu_kcd_launch_wait_slot(unsigned slot) {
   return launch_wait_slot(slot);
 }
 
+bool lggpu_kcd_async_mode(void) {
+  static int cached = -1;
+  if (cached < 0)
+    cached = getenv("LGGPU_KCD_ASYNC") != NULL;
+  return cached != 0;
+}
+
+int lggpu_kcd_launch_sync(void) {
+  if (g_failed)
+    return -EIO;
+  int rc = 0;
+  /* Every slot that still shows the arm value has work in flight; waiting only
+   * g_karg_slot would miss a two-slot caller whose last submit was elsewhere. */
+  for (unsigned s = 0; s < LGGPU_KCD_RING_SLOTS; ++s) {
+    if (!g_completion[s])
+      continue;
+    /* Acquire load: the GPU's stores must not be reordered after this check. */
+    if (__atomic_load_n(g_completion[s], __ATOMIC_ACQUIRE) != launch_arm_value())
+      continue; /* already retired: do not re-stamp the runtime */
+    rc = launch_wait_slot(s);
+    if (rc)
+      return rc;
+  }
+  /* Even when everything had already retired, order the GPU's writes before
+   * the caller's host reads on a weakly ordered machine. */
+  atomic_thread_fence(memory_order_seq_cst);
+  return 0;
+}
+
 int64_t lggpu_kcd_last_runtime_ns(void) {
   return atomic_load_explicit(&g_last_runtime_ns, memory_order_acquire);
 }
@@ -861,8 +890,8 @@ int lggpu_kcd_launch_run(const struct lggpu_kcd_launch_spec* s) {
      * 0x187, which is what 0x220 produces (lggpu_kcd.c:589 note).
      * ORT_LGGPU_KCD_DESC_FLAGS overrides it so the two can be compared (journal
      * section 459). */
-    if (const char* df = getenv("ORT_LGGPU_KCD_DESC_FLAGS");
-        df != NULL && df[0] != '\0')
+    const char* df = getenv("ORT_LGGPU_KCD_DESC_FLAGS");
+    if (df != NULL && df[0] != '\0')
       di.desc_flags = (uint32_t)strtoul(df, NULL, 0);
     di.agent90 = AGENT_90;
     di.sgpr = s->sgpr;
@@ -916,6 +945,59 @@ int lggpu_kcd_launch_run(const struct lggpu_kcd_launch_spec* s) {
         fprintf(stderr, " %02x=%08x", i * 4, stream[i]);
       fprintf(stderr, "\n");
     }
+    /* The ring is append-only (no wrap protocol is implemented), so a grid
+     * billed as many single-group dispatches eventually fills it. Every
+     * earlier submission has been consumed by this point, so restart the
+     * queue with an empty ring instead of failing the dispatch.
+     *
+     * This must run BEFORE the completion word is armed below: the drain waits
+     * on all eight slots, and a slot armed but not yet submitted never
+     * completes, so the reverse order cost a full 30 s timeout and left
+     * g_failed set, which rejects every later launch.
+     *
+     * pending_wptr is a BYTE offset while n counts dwords, so n is scaled. */
+    if (g_q.pending_wptr + (uint32_t)n * 4u + 1024u > RING_BYTES) {
+      unsigned previous_used = g_q.pending_wptr;
+      /* Destroying the queue discards the ring, so retire all ring slots before
+       * restart. */
+      for (unsigned s = 0; s < LGGPU_KCD_RING_SLOTS; ++s) {
+        const int wrc = launch_wait_slot(s);
+        if (wrc)
+          return wrc;
+      }
+      if (lggpu_kcd_destroy_queue(&g_dev, &g_q)) {
+        g_failed = 1;
+        fprintf(stderr, "lggpu: KCD ring restart failed\n");
+        return -EIO;
+      }
+      /* Clear the host cells BEFORE the new queue exists: the driver latches
+       * the write pointer at create time, and the old ~64 MiB value would
+       * publish the whole retired ring to it.  Release stores: the driver
+       * polls these cells and the reset must be visible before the create. */
+      volatile uint32_t* wcell =
+          (volatile uint32_t*)((char*)g_ring_bo.cpu + RING_BYTES);
+      volatile uint32_t* rcell =
+          (volatile uint32_t*)((char*)g_ring_bo.cpu + RING_BYTES + 4);
+      __atomic_store_n(wcell, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(rcell, 0u, __ATOMIC_RELEASE);
+      if (lggpu_kcd_create_queue(
+              &g_dev,
+              &g_q,
+              RING_VA,
+              g_ring_bo.cpu,
+              RING_BYTES,
+              (char*)g_ring_bo.cpu + RING_BYTES,
+              (char*)g_ring_bo.cpu + RING_BYTES + 4)) {
+        g_failed = 1;
+        fprintf(stderr, "lggpu: KCD ring restart failed\n");
+        return -EIO;
+      }
+      g_q.pending_wptr = 0;
+      fprintf(
+          stderr,
+          "lggpu: KCD ring restarted after %u bytes\n",
+          (unsigned)previous_used);
+    }
     int64_t ct0 = os_time_get_nano();
     /* ALWAYS arm word 0 before the submit.  The completion flag is a value
      * transition, not a level (journal 259), so a word still holding the
@@ -940,50 +1022,6 @@ int lggpu_kcd_launch_run(const struct lggpu_kcd_launch_spec* s) {
     g_completion[g_karg_slot] = (volatile uint64_t*)sig_cpu_slot(g_karg_slot);
     g_armed_ns[g_karg_slot] = ct0;
     g_last_seq++;
-    /* The ring is append-only (no wrap protocol is implemented), so a grid
-     * billed as many single-group dispatches eventually fills it. Every
-     * earlier submission has been consumed by this point, so restart the
-     * queue with an empty ring instead of failing the dispatch. */
-    /* Leave room for the submit path's own padding: the record is larger
-     * than the stream length, and a short tail must not fall through to an
-     * ENOSPC submit. */
-    if (g_q.pending_wptr + (uint32_t)n + 1024u > RING_BYTES) {
-      unsigned previous_used = g_q.pending_wptr;
-      /* Destroying the queue discards the ring, so retire all ring slots before
-       * restart. */
-      for (unsigned s = 0; s < LGGPU_KCD_RING_SLOTS; ++s) {
-        const int wrc = launch_wait_slot(s);
-        if (wrc)
-          return wrc;
-      }
-      if (lggpu_kcd_destroy_queue(&g_dev, &g_q)) {
-        g_failed = 1;
-        fprintf(stderr, "lggpu: KCD ring restart failed\n");
-        return -EIO;
-      }
-      if (lggpu_kcd_create_queue(
-              &g_dev,
-              &g_q,
-              RING_VA,
-              g_ring_bo.cpu,
-              RING_BYTES,
-              (char*)g_ring_bo.cpu + RING_BYTES,
-              (char*)g_ring_bo.cpu + RING_BYTES + 4)) {
-        g_failed = 1;
-        fprintf(stderr, "lggpu: KCD ring restart failed\n");
-        return -EIO;
-      }
-      /* The restart reuses the same host cells: clear both pointers so the
-       * next submit starts at offset zero instead of inheriting the full
-       * ring's write pointer. */
-      *(volatile uint32_t*)((char*)g_ring_bo.cpu + RING_BYTES) = 0;
-      *(volatile uint32_t*)((char*)g_ring_bo.cpu + RING_BYTES + 4) = 0;
-      g_q.pending_wptr = 0;
-      fprintf(
-          stderr,
-          "lggpu: KCD ring restarted after %u bytes\n",
-          (unsigned)previous_used);
-    }
     const int64_t ct_fill = os_time_get_nano();
     int submit_rc = lggpu_kcd_submit_mcs(&g_dev, &g_q, stream, (uint32_t)n);
     const int64_t ct_submit = os_time_get_nano();
@@ -1011,13 +1049,19 @@ int lggpu_kcd_launch_run(const struct lggpu_kcd_launch_spec* s) {
      * boundary instead of on every dispatch (2026-10-30: every dispatch paid
      * ~9 ms for the CP's read-pointer cadence, measured 8.76 ms with a 1 us
      * poll, while the GPU work itself was 1.08 ms). */
-    const bool ring_tight = g_q.pending_wptr + n + 4096u > RING_BYTES;
+    const bool ring_tight =
+        g_q.pending_wptr + (uint32_t)n * 4u + 4096u > RING_BYTES;
     if (ring_tight &&
         lggpu_kcd_poll_consumed(
             g_q.rptr_cpu,
             g_q.pending_wptr,
             launch_poll_spins(),
             launch_pause)) {
+      /* The published window may not have been read.  A later dispatch would
+       * overwrite entries the CP could still fetch, so this sequence is ruined
+       * even though the submit returned 0 -- same treatment as a submit
+       * failure. */
+      g_failed = 1;
       launch_dump_completion("at CP-consumed (TIMED OUT)", ct0);
       return -ETIMEDOUT;
     }

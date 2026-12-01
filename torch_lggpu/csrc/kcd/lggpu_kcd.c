@@ -87,22 +87,29 @@ int lggpu_kcd_init(struct lggpu_kcd_device* dev, int drm_fd) {
   for (int acquire_try = 0;; ++acquire_try) {
     if (ioctl(dev->kfd, LGKCD_IOC_ACQUIRE_VM, &vm) == 0)
       return 0;
-    int e = -errno;
-    const int retryable = (e == EBUSY || e == EAGAIN || e == EINVAL);
+    /* errno is POSITIVE.  Negating it here (the file's return convention) and
+     * then comparing the negative value against EBUSY/EAGAIN/EINVAL made every
+     * one of them non-retryable, so this loop never retried once: the first
+     * transient busy after a predecessor's asynchronous teardown went straight
+     * to the close() path the comment above calls the expensive one. */
+    const int err = errno;
+    const int retryable = (err == EBUSY || err == EAGAIN || err == EINVAL);
     if (!retryable || acquire_try >= LGGPU_KCD_ACQUIRE_RETRIES) {
       fprintf(
           stderr,
           "lggpu: KCD ACQUIRE_VM gave up after %d attempt(s): %d\n",
           acquire_try + 1,
-          e);
+          err);
       close(dev->kfd);
-      return e;
+      dev->kfd = -1; /* never leave a closed descriptor where a later ioctl
+                        would use it */
+      return -err;
     }
     if (acquire_try == 0)
       fprintf(
           stderr,
           "lggpu: KCD ACQUIRE_VM busy (%d), waiting up to %d ms\n",
-          e,
+          err,
           LGGPU_KCD_ACQUIRE_RETRIES * LGGPU_KCD_ACQUIRE_SLEEP_MS);
     usleep(LGGPU_KCD_ACQUIRE_SLEEP_MS * 1000);
   }
@@ -179,7 +186,7 @@ int lggpu_kcd_create_queue(
   q->rptr_cpu = (volatile uint32_t*)rptr_cpu;
   q->pending_wptr = *q->wptr_cpu;
   q->wptr_dword_units = 0;
-  dev->active_queues = 1;
+  dev->active_queues++; /* create_queue_ex already counted its own */
   return 0;
 }
 
@@ -191,8 +198,8 @@ int lggpu_kcd_destroy_queue(
     uint32_t pad;
   } d = {q->queue_id, 0};
   int rc = ioctl(dev->kfd, LGKCD_IOC_DESTROY_QUEUE, &d) ? -errno : 0;
-  if (rc == 0)
-    dev->active_queues = 0;
+  if (rc == 0 && dev->active_queues > 0)
+    dev->active_queues--; /* was `= 0`, which forgot any second queue */
   return rc;
 }
 
@@ -344,6 +351,9 @@ int lggpu_mcs_build_dispatch_v2(
     const struct lggpu_mcs_dispatch_desc* d) {
   uint32_t off = 0;
   if (d->nregvals) {
+    /* The appender has no cap of its own, so the room is checked first. */
+    if (1u + 2u * d->nregvals > cap)
+      return -1;
     off += lggpu_mcs_append_stscfg(buf, off, d->regvals, d->nregvals, 0);
   }
   if (off + 10 > cap)
@@ -646,6 +656,10 @@ uint32_t lggpu_kd_roundup_pow2(uint32_t v) {
   uint32_t r = 1;
   if (!v)
     return 0;
+  /* v > 2^31 has no power of two at or above it in 32 bits; without this the
+   * shift wraps to 0 and `0 < v` loops forever. */
+  if (v > 0x80000000u)
+    return 0;
   while (r < v)
     r <<= 1;
   return r;
@@ -871,8 +885,8 @@ int lggpu_kcd_build_direct_launch(
    * scratch) stays exactly as captured, which is the one form of replication
    * that does not require knowing what those coupled fields mean (journal
    * section 669, and work/vendor-tensile/re doc section 11). */
-  if (const char* rp = getenv("ORT_LGGPU_KCD_RAW_PACKET");
-      rp != NULL && rp[0] != '\0') {
+  const char* rp = getenv("ORT_LGGPU_KCD_RAW_PACKET");
+  if (rp != NULL && rp[0] != '\0') {
     FILE* rf = fopen(rp, "rb");
     if (rf == NULL)
       return -5;
@@ -903,9 +917,9 @@ int lggpu_kcd_build_direct_launch(
      knob below used to be documented as a preload count, so writing 60 into it
      claimed 60 waves per group and reset the GPU four times (journal section
      199).  It is kept, with the meaning corrected, as WAVES_PER_GROUP. */
-  if (const char* w = getenv("ORT_LGGPU_KCD_WAVES_PER_GROUP");
-      w != NULL && w[0] != '\0') {
-    const long v = strtol(w, NULL, 0);
+  const char* wp = getenv("ORT_LGGPU_KCD_WAVES_PER_GROUP");
+  if (wp != NULL && wp[0] != '\0') {
+    const long v = strtol(wp, NULL, 0);
     if (v > 0 && v <= 64)
       dp.cfg30 = (dp.cfg30 & ~(0xffu << 16)) | ((uint32_t)v << 16);
   }
@@ -915,11 +929,11 @@ int lggpu_kcd_build_direct_launch(
    * the descriptor keep different words in those two slots.  These knobs let a
    * replay send the stream's values without touching the descriptor (journal
    * section 464). */
-  if (const char* c30 = getenv("ORT_LGGPU_KCD_CFG30");
-      c30 != NULL && c30[0] != '\0')
+  const char* c30 = getenv("ORT_LGGPU_KCD_CFG30");
+  if (c30 != NULL && c30[0] != '\0')
     dp.cfg30 = (uint32_t)strtoul(c30, NULL, 0);
-  if (const char* c34 = getenv("ORT_LGGPU_KCD_CFG34");
-      c34 != NULL && c34[0] != '\0')
+  const char* c34 = getenv("ORT_LGGPU_KCD_CFG34");
+  if (c34 != NULL && c34[0] != '\0')
     dp.cfg34 = (uint32_t)strtoul(c34, NULL, 0);
   /* A captured descriptor is the payload itself: the vendor's own words carry
    * the geometry this launcher has no formula for (cfg30 bits 16..23 = 8 waves
@@ -936,8 +950,20 @@ int lggpu_kcd_build_direct_launch(
       return -2;
     const size_t got = fread(captured, 1, sizeof captured, f);
     fclose(f);
-    if (got < 0x38)
+    /* desc_out is a 96-byte descriptor by contract (lggpu_kcd.h).  A longer
+     * capture is not this format, and truncating it would rewrite words the
+     * stream reads. */
+    if (got < 0x38 || got > 0x60) {
+      fprintf(
+          stderr,
+          "lggpu: ORT_LGGPU_KCD_PREBUILT_KD %s is %zu bytes, want 0x38..0x60\n",
+          prebuilt,
+          got);
       return -2;
+    }
+    /* desc_out is a reused slot buffer: a short file would leave the tail of
+     * the previous descriptor in the words the stream reads. */
+    memset(in->desc_out, 0, 96);
     memcpy(in->desc_out, captured, got);
     uint64_t entry = in->entry_va, karg = in->kernarg_va;
     memcpy(in->desc_out + 0x20, &entry, 8);
@@ -948,9 +974,9 @@ int lggpu_kcd_build_direct_launch(
      * claim a 60-wave group and reset the GPU.  Kept behind the corrected name
      * so a future experiment can vary the wave count without re-deriving this.
      */
-    if (const char* w = getenv("ORT_LGGPU_KCD_WAVES_PER_GROUP");
-        w != NULL && w[0] != '\0') {
-      const long v = strtol(w, NULL, 0);
+    const char* wg = getenv("ORT_LGGPU_KCD_WAVES_PER_GROUP");
+    if (wg != NULL && wg[0] != '\0') {
+      const long v = strtol(wg, NULL, 0);
       if (v > 0 && v <= 64) {
         uint32_t cfg30;
         memcpy(&cfg30, in->desc_out + 0x30, 4);
@@ -1006,6 +1032,9 @@ int lggpu_mcs_build_dispatch(
   uint32_t off = 0, w;
   uint32_t body[6];
   if (d->nregvals) {
+    /* Checked before the write: lggpu_mcs_append_stscfg has no cap. */
+    if (1u + 2u * d->nregvals > cap)
+      return -1;
     w = lggpu_mcs_append_stscfg(buf, off, d->regvals, d->nregvals, prev_word);
     prev_word = buf[off];
     off += w;
