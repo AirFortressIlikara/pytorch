@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torch-lggpu"
+version = "0.2.0"
+description = "Cleanroom PyTorch 2.15 PrivateUse1 backend for Loongson LG200 (2K3000) GPU"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = ["torch"]
+
+[project.entry-points."torch.backends"]
+lggpu = "torch_lggpu:_autoload"
+
+[project.entry-points."torch_dynamo_backends"]
+lggpu = "torch_lggpu.compile:lggpu_backend"
+
+[project.scripts]
+lggpu-serve = "torch_lggpu.cli_server:main"
+lggpu-chat = "torch_lggpu.cli_chat:main"
+
+# `pip install .` used to fail with "Multiple top-level packages discovered"
+# because the source tree also carries csrc/, kernels/, scripts/, tests/ and
+# examples/.  Pin the package and ship the prebuilt extension; setup.py forces
+# the cross wheel tag (cp314 / linux_loongarch64) so the LoongArch _C.so can
+# never be installed on another architecture by accident.  The complete,
+# kernel-bearing wheel is still scripts/build_wheel.sh.
+[tool.setuptools]
+packages = ["torch_lggpu"]
+
+[tool.setuptools.package-data]
+torch_lggpu = ["_C.so", "kernels/*"]
