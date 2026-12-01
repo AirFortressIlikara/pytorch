@@ -499,7 +499,14 @@ BoCtx* Gemv7Packed(
   const size_t want = static_cast<size_t>(np) * static_cast<size_t>(k_tier);
   // Evict least-recently-used entries until this one fits; if it cannot fit
   // even alone (a model larger than the cap) it still gets a slot of its own.
+  // An eviction returns a pack BO to the pool while a dispatch that reads it may
+  // still be queued (the async paths submit several back to back, and the pool
+  // hands the same VA to the next allocation), so drain once when anything is
+  // actually going to go.
   const size_t cap = Gemv7PackCap();
+  if (!g_gemv7.packs.empty() &&
+      g_gemv7.pack_bytes + g_gemv7.vram_pack_bytes + want > cap)
+    LggpuSyncBeforeHostRead();
   while (!g_gemv7.packs.empty() &&
          g_gemv7.pack_bytes + g_gemv7.vram_pack_bytes + want > cap) {
     size_t lru = 0;

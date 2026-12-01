@@ -1183,6 +1183,15 @@ std::tuple<::at::Tensor, ::at::Tensor> moe_topk_softmax_fused(
       sel_idx.data(),
       sel_w.data());
 
+  // The q4 pack cache keys on the weight address, which an in-place update of an
+  // expert leaves alone.  Stamp the experts this token selects before any
+  // dispatch can reuse a pack built from the previous bytes.
+  for (int64_t r = 0; r < top_k; ++r) {
+    const size_t e = static_cast<size_t>(sel_idx[static_cast<size_t>(r)]);
+    NoteWeightVersion(in_w[e].data_ptr(), LggpuTensorVersion(in_w[e]));
+    NoteWeightVersion(out_w[e].data_ptr(), LggpuTensorVersion(out_w[e]));
+  }
+
   static std::vector<float> h_buf, act_buf, o_buf, acc_buf;
   h_buf.resize(static_cast<size_t>(top_k * in_out));
   act_buf.resize(static_cast<size_t>(inter));

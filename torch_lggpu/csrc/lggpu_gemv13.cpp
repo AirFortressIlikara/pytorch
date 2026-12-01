@@ -117,6 +117,12 @@ const Gemv13Pack* Gemv13Packed(
       static_cast<size_t>(k_tier / 128) * sizeof(float);
   const size_t total_want = w_want + s_want;
   const size_t cap = Gemv7PackCap();
+  // Same race as the v7 pack eviction: the async MoE path submits up to top_k
+  // q4 dispatches back to back, so an eviction here can hand a BO that a queued
+  // dispatch still reads to the next allocation.
+  if (!g_gemv7.packs_q4.empty() &&
+      g_gemv7.pack_bytes + g_gemv7.vram_pack_bytes + total_want > cap)
+    LggpuSyncBeforeHostRead();
   bool evicted = false;
   while (!g_gemv7.packs_q4.empty() &&
          g_gemv7.pack_bytes + g_gemv7.vram_pack_bytes + total_want > cap) {
