@@ -396,6 +396,18 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
   TORCH_CHECK(
       Hkv > 0 && (Hq % Hkv) == 0,
       "torch_lggpu.gqa_attention: Hq must be a multiple of Hkv");
+  /* The fused causal arm implements S == T only.  With S != T aten's reference
+   * is the TOP-LEFT mask (row i attends j <= i, verified against the math
+   * backend on the board: 4.9e-08), while the kernel's causal flag produced a
+   * different mask for S < T and applied none at all for S > T (rel ~1.0 both
+   * ways).  Materialise the same mask and take the masked path. */
+  if (is_causal && S != T) {
+    const ::at::Tensor keep = ::at::tril(::at::ones({S, T}, q_in.options()));
+    const ::at::Tensor causal =
+        ::at::zeros({S, T}, q_in.options()).masked_fill_(keep == 0, -1e30f);
+    return gqa_attention_fused(
+        q_in, k_in, v_in, scale, causal, std::nullopt, false);
+  }
   /* An explicit scale=0.0 used to be read as "not given" and replaced by
    * 1/sqrt(D); the optional distinguishes them the way aten does. */
   const float sc = scale.has_value()
