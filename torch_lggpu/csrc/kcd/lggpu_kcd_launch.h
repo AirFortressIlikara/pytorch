@@ -137,6 +137,13 @@ int lggpu_kcd_launch_wait(void);
  * way to ask whether the dispatch that used a slot has retired before refilling
  * it. */
 int lggpu_kcd_launch_wait_slot(unsigned slot);
+/* True when LGGPU_KCD_ASYNC=1 asked for submit-without-wait.  Cached; the
+ * caller uses it to decide whether a host-side read needs a wait first. */
+bool lggpu_kcd_async_mode(void);
+/* Wait for the dispatch armed on the current slot, if it has not retired yet.
+ * Returns 0 when nothing is in flight; cheap on the synchronous path because a
+ * completed slot is recognised without touching the clock. */
+int lggpu_kcd_launch_sync(void);
 bool lggpu_kcd_primary_complete(const volatile uint64_t* word, uint64_t seq);
 
 /* Completion state of the last armed dispatch.  The KCD completion word is a

@@ -37,19 +37,19 @@
  * supported (nothing in the tooling needs it). */
 /* Per-dispatch witnesses: the patched code hash, the kernarg hash and the
  * completion record are the evidence that the CP fetched and executed exactly
- * this stream, so they stay on by default -- an acceptance run has to be able
- * to show what it executed. They cost three unconditional writes and two hashes
- * (one over the code BO, one over local memory) per dispatch, which a run that
- * only needs the caller's own verified result does not have to pay: every CTS
- * case checks its result buffers. LGGPU_KCD_WITNESS=0 turns them off; anything
- * else, including the variable being unset, keeps them. Failure and refusal
- * diagnostics are not part of this switch.
+ * this stream. They are OPT-IN (LGGPU_KCD_WITNESS=1) because they also force
+ * the slow kernarg path -- fast_karg is refused while the witness is on, so a
+ * default-on witness cost every dispatch an 8 KiB memset plus a 32 KiB local
+ * hash and a line on stderr.  An acceptance run sets the variable and gets the
+ * evidence back.  Failure and refusal diagnostics are not part of this switch.
  */
 static inline bool lggpu_kcd_witness_enabled(void) {
   static int cached = -1;
   if (cached < 0) {
     const char* value = getenv("LGGPU_KCD_WITNESS");
-    cached = !(value && value[0] == '0' && value[1] == '\0');
+    /* WITNESS_ALL asks for the unsampled stream, so it implies the witness. */
+    cached = (value && value[0] == '1' && value[1] == '\0') ||
+        getenv("LGGPU_KCD_WITNESS_ALL") != NULL;
   }
   return cached != 0;
 }
