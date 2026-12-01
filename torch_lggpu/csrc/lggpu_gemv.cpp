@@ -664,6 +664,9 @@ bool EnsureG7(BoCtx** bo, size_t* have, size_t want) {
 // Drop every pack cache / in-place entry whose source weight lives inside
 // [lo, hi).  Two callers: the allocator (a BO is being freed or recycled) and
 // NoteWeightVersion (a weight was rewritten without moving).
+std::mutex g_w_ver_mu;
+std::unordered_map<const void*, uint32_t> g_w_ver;
+
 static void InvalidateWeightRange(uintptr_t lo, uintptr_t hi) {
   for (size_t i = 0; i < g_gemv7.packs.size();) {
     const uintptr_t wp = reinterpret_cast<uintptr_t>(g_gemv7.packs[i].w);
@@ -731,6 +734,19 @@ static void InvalidateWeightRange(uintptr_t lo, uintptr_t hi) {
     g_gemv.last_n = 0;
     g_gemv.last_k = 0;
   }
+  // The version stamps are per address and would otherwise live forever: a BO
+  // free (or a fallback free, which comes through ForgetWeightVersion) is the
+  // moment the address stops naming that weight.
+  {
+    std::lock_guard<std::mutex> lock(g_w_ver_mu);
+    for (auto it = g_w_ver.begin(); it != g_w_ver.end();) {
+      const uintptr_t p = reinterpret_cast<uintptr_t>(it->first);
+      if (p >= lo && p < hi)
+        it = g_w_ver.erase(it);
+      else
+        ++it;
+    }
+  }
 }
 
 void InvalidateGemv7PacksForBo(const BoCtx* bo) {
@@ -739,9 +755,6 @@ void InvalidateGemv7PacksForBo(const BoCtx* bo) {
   const uintptr_t lo = reinterpret_cast<uintptr_t>(bo->cpu);
   InvalidateWeightRange(lo, lo + static_cast<uintptr_t>(bo->size));
 }
-
-std::mutex g_w_ver_mu;
-std::unordered_map<const void*, uint32_t> g_w_ver;
 
 // An in-place update (w.copy_(...)) keeps the address and the shape, which is
 // all of these caches key on; the version counter is the only evidence that the
@@ -768,6 +781,13 @@ void NoteWeightVersion(const void* p, uint32_t ver) {
     const uintptr_t at = reinterpret_cast<uintptr_t>(p);
     InvalidateWeightRange(at, at + 1);
   }
+}
+
+void ForgetWeightVersion(const void* p) {
+  if (p == nullptr)
+    return;
+  std::lock_guard<std::mutex> lock(g_w_ver_mu);
+  g_w_ver.erase(p);
 }
 
 bool Gemv7SlotGeometry(

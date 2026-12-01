@@ -1108,6 +1108,8 @@ inline void LggpuSyncBeforeHostRead() {
   if (Cfg().defer || Cfg().async || lggpu_kcd_async_mode())
     lggpu_torch_synchronize();
 }
+// Declared ahead of the allocator: the fallback deleter drops its version stamp.
+void ForgetWeightVersion(const void* p);
 // Narrower gate for a dying BO: under async the queue only has to be drained if
 // some still-armed dispatch actually names this allocation, which is what its
 // argument pages answer.  Deferred elementwise bitmaps arm no slot of their own,
@@ -1148,6 +1150,10 @@ struct LggpuAllocator final : c10::Allocator {
     std::memcpy(dest, src, count);
   }
   static void deleter(void* p) {
+    // A fallback allocation is never a cache source (the device paths gate on
+    // BoOf), but its address can still be in the version table; drop the entry
+    // or the table grows with every transient host tensor.
+    ForgetWeightVersion(p);
     std::free(p);
   }
   static void bo_deleter(void* ctx) {
