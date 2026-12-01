@@ -544,6 +544,56 @@ raise SystemExit(0 if rel <= 1e-5 else 1)
         return r.returncode == 0
     check("fgemm gid+W8 falls back instead of answering", fgemm_gid8_refused)
 
+    def hproj_fuses_and_refreshes():
+        """torch.compile's horizontal projection fuse: it must fire, and refresh.
+
+        The pass used to require every weight to precede the first projection,
+        which no real module satisfies (w2 comes after proj1), so it never fired;
+        and its concat cache keyed on the address only, so an in-place weight
+        update kept the old product.
+        """
+        import torch.fx as fx
+
+        from torch_lggpu.compile import fuse_lggpu_graph
+
+        class TwoProj(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w1 = torch.randint(-8, 8, (64, 256), dtype=torch.int8)
+                self.s1 = torch.rand(64) + 0.1
+                self.w2 = torch.randint(-8, 8, (192, 256), dtype=torch.int8)
+                self.s2 = torch.rand(192) + 0.1
+
+            def forward(self, x):
+                return (
+                    torch._weight_int8pack_mm(x, self.w1, self.s1),
+                    torch._weight_int8pack_mm(x, self.w2, self.s2),
+                )
+
+        torch.manual_seed(0)
+        mod = TwoProj()
+        fut = fuse_lggpu_graph(fx.symbolic_trace(mod))
+        fused = any(
+            n.op == "call_module"
+            and type(fut.get_submodule(str(n.target))).__name__ == "_FusedHorizontalProj"
+            for n in fut.graph.nodes
+        )
+        x = torch.randn(1, 256)
+        xd = x.to("lggpu")
+        a1, b1 = fut(xd)
+        r1 = x @ (mod.w1.float() * mod.s1[:, None]).T
+        new_w1 = torch.randint(-8, 8, mod.w1.shape, dtype=torch.int8)
+        new_w2 = torch.randint(-8, 8, mod.w2.shape, dtype=torch.int8)
+        mod.w1.copy_(new_w1)
+        mod.w2.copy_(new_w2)
+        a2, b2 = fut(xd)
+        r2 = x @ (new_w1.float() * mod.s1[:, None]).T
+        r2b = x @ (new_w2.float() * mod.s2[:, None]).T
+        rel = max(rel_of(a1.cpu(), r1), rel_of(a2.cpu(), r2), rel_of(b2.cpu(), r2b))
+        return bool(fused and rel <= 1e-5)
+
+    check("compile hproj fires + refreshes", hproj_fuses_and_refreshes)
+
     def moe_inplace_vs_fresh():
         """A rewritten expert must not be served from the pack cache.
 
