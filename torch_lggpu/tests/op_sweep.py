@@ -409,6 +409,26 @@ def fused_ops():
         return dev, torch.nn.functional.conv2d(x, wf, bias, 1, 1)
     case("torch_lggpu.conv2d_int8pack", f_conv_i8, 1e-5)
 
+    def f_causal_st(S, T):
+        # The fused causal arm is S == T only.  With S != T the reference is the
+        # TOP-LEFT mask, and before this was handled the device answer was rel
+        # ~1.0 for both directions (wrong mask for S < T, no mask for S > T).
+        def run():
+            q = torch.randn(1, 2, S, 32)
+            k = torch.randn(1, 2, T, 32)
+            v = torch.randn(1, 2, T, 32)
+            dev = torch.nn.functional.scaled_dot_product_attention(
+                q.to("lggpu"), k.to("lggpu"), v.to("lggpu"), is_causal=True
+            ).cpu()
+            ref = torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, is_causal=True
+            )
+            return dev, ref
+        return run
+    case("sdpa is_causal S=4 T=128", f_causal_st(4, 128), 1e-5)
+    case("sdpa is_causal S=4 T=8", f_causal_st(4, 8), 1e-5)
+    case("sdpa is_causal S=8 T=4", f_causal_st(8, 4), 1e-5)
+
     def moe_inplace_vs_fresh():
         """A rewritten expert must not be served from the pack cache.
 
