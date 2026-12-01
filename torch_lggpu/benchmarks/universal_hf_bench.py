@@ -182,7 +182,7 @@ def test_pillar3_static_cache() -> None:
         q_c, k_c[:, :, :38, :].repeat_interleave(6, dim=1), v_c[:, :, :38, :].repeat_interleave(6, dim=1)
     )
     y_sc = torch.ops.torch_lggpu.gqa_attention(
-        q_c.to("lggpu"), k_c.to("lggpu"), v_c.to("lggpu"), 0.0, mask_c.to("lggpu"), None, False
+        q_c.to("lggpu"), k_c.to("lggpu"), v_c.to("lggpu"), None, mask_c.to("lggpu"), None, False
     ).cpu()
     rel_gqa = (y_ref - y_sc).norm().item() / (y_ref.norm().item() + 1e-12)
     print(f"  unit checks: index_copy_ exact=True  StaticCache-GQA rel={rel_gqa:.2e}", flush=True)

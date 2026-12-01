@@ -42,14 +42,21 @@ def current_device() -> int:
 
 
 def set_device(device) -> None:
-    index = torch._C._get_device_index(device, optional=False) if hasattr(torch._C, "_get_device_index") else 0
+    # torch._C has no _get_device_index; the hasattr guard made every index
+    # resolve to 0, so set_device(1) passed silently.  Normalise here instead.
+    if isinstance(device, int):
+        index = device
+    else:
+        dev = torch.device(device)
+        index = 0 if dev.index is None else dev.index
     if index != 0:
         raise AssertionError(f"lggpu: invalid device index {index} (only 0 exists)")
 
 
 def synchronize(device=None) -> None:
-    # Every op is synchronous today (submit + wait inside the kernel path).
-    return None
+    # A real wait: with LGGPU_TORCH_ASYNC=1 / LGGPU_KCD_ASYNC=1 the dispatch is
+    # left in flight, and the old no-op returned before the result existed.
+    torch.ops.torch_lggpu.synchronize()
 
 
 def get_device_name(device=None) -> str:

@@ -17,6 +17,7 @@ Diagnostics:
     LGGPU_TORCH_COMPILE_TRACE=1   prints fusion counts per compiled graph.
 """
 
+import math
 import operator
 import os
 import torch
@@ -84,10 +85,33 @@ def _is_sigmoid(n: fx.Node):
 
 
 def _unwrap_to_fp32(n: fx.Node) -> fx.Node:
-    """Unwrap `.to(dtype)` / `.float()` cast nodes common in HF RMSNorm."""
-    if n.op == "call_method" and n.target in ("to", "float") and n.args and isinstance(n.args[0], fx.Node):
-        return n.args[0]
-    return n
+    """Unwrap a `.float()` / `.to(torch.float32)` cast common in HF RMSNorm.
+
+    Only an unambiguous fp32 cast is unwrapped: `.to(device)`, `.to(other)`
+    (adopts the other tensor's dtype/device) and `.to(torch.float16)` all change
+    the values or the placement, and fusing through them silently changed the
+    numbers.
+    """
+    if n.op != "call_method" or n.target not in ("to", "float"):
+        return n
+    if n.target == "float":
+        return n.args[0] if n.args else n
+    kwargs = n.kwargs or {}
+    if kwargs.get("device") is not None or kwargs.get("copy") is True:
+        return n
+    # FX keeps the receiver in args[0]: `x.to(torch.float32)` is
+    # args == (x, torch.float32), so the dtype sits in args[1].  Reading args[0]
+    # and requiring len(args) <= 1 meant the most common HF cast never matched.
+    # A positional args[1] may also be a device or another tensor
+    # (`to(device)`, `to(other)`), so only a literal torch.float32 there counts;
+    # a keyword dtype must not be accompanied by a positional argument at all
+    # (`to(device, dtype=...)`).
+    if "dtype" in kwargs:
+        if len(n.args) != 1 or kwargs["dtype"] is not torch.float32:
+            return n
+    elif not (len(n.args) == 2 and n.args[1] is torch.float32):
+        return n
+    return n.args[0]
 
 
 def _is_silu(n: fx.Node, gm: fx.GraphModule | None = None):
@@ -120,7 +144,11 @@ def _extract_last_slice(n: fx.Node):
     q, idx = n.args
     if not isinstance(q, fx.Node) or not isinstance(idx, tuple) or len(idx) < 2:
         return None
-    # Match (Ellipsis, slice(...)) or (slice(None), ..., slice(...))
+    # Match (Ellipsis, slice(...)).  Without the Ellipsis the last entry is not
+    # guaranteed to be the last dimension: `q[:, :, a:b]` on a 4-D q slices dim
+    # 2, and treating that as dim -1 made the RoPE split read the wrong axis.
+    if not any(elem is Ellipsis for elem in idx[:-1]):
+        return None
     last = idx[-1]
     if not isinstance(last, slice) or last.step not in (None, 1):
         return None
@@ -368,10 +396,25 @@ def _match_gelu(node: fx.Node, gm: fx.GraphModule):
             def _is_sqrt2pi(v):
                 if isinstance(v, float) and abs(v - 0.7978845608) < 1e-4:
                     return True
-                # Under dynamic=True, Dynamo lifts math.sqrt(2.0 / math.pi) into sqrt(truediv(2.0, item)).
-                if isinstance(v, fx.Node) and v.op == "call_function" and len(v.args) == 1:
+                # Under dynamic=True, Dynamo lifts math.sqrt(2.0 / math.pi) into
+                # sqrt(truediv(2.0, 3.141592653589793)).  The callee and the
+                # denominator used to go unchecked, so any sqrt(2.0 / k)
+                # matched this GELU constant.
+                if (
+                    isinstance(v, fx.Node)
+                    and v.op == "call_function"
+                    and v.target is math.sqrt
+                    and len(v.args) == 1
+                ):
                     arg0 = v.args[0]
-                    if isinstance(arg0, fx.Node) and _is_div(arg0) and len(arg0.args) == 2 and arg0.args[0] in (2, 2.0):
+                    if (
+                        isinstance(arg0, fx.Node)
+                        and _is_div(arg0)
+                        and len(arg0.args) == 2
+                        and arg0.args[0] in (2, 2.0)
+                        and isinstance(arg0.args[1], float)
+                        and abs(arg0.args[1] - math.pi) < 1e-6
+                    ):
                         return True
                 return False
             inner_add = None
@@ -488,9 +531,12 @@ def _match_eager_gqa_attention(node: fx.Node, gm: fx.GraphModule | None = None):
                         mm1 = sa
                         scale = 1.0 / float(fval)
                     elif fval is not None:
-                        # GPT-2 `torch.full([], value.size(-1) ** 0.5, ...)` -> scale=0.0 uses 1/sqrt(D)
+                        # GPT-2 scales by a `torch.full([], value.size(-1) ** 0.5)`
+                        # node: leave it to the kernel's 1/sqrt(D) default.  The
+                        # old 0.0 sentinel meant "default", but an explicit 0.0
+                        # is a real scale now and zeroed every score.
                         mm1 = sa
-                        scale = 0.0
+                        scale = None
         if not _is_matmul(mm1) or len(mm1.args) != 2:
             continue
         q_node, kt_node = mm1.args
@@ -528,7 +574,13 @@ def _match_sdpa(node: fx.Node):
     if not isinstance(is_causal, bool):
         return None
     scale = node.kwargs.get("scale", None)
-    scale_f = float(scale) if isinstance(scale, (int, float)) else 0.0
+    # Only None or a literal number can be forwarded to the fused op: a symbolic
+    # scale would not convert to the schema's `float?`.
+    if scale is not None and not isinstance(scale, (int, float)):
+        return None
+    # None means "kernel default 1/sqrt(D)"; 0.0 is a real scale now, so the old
+    # 0.0 sentinel silently zeroed every score of an un-scaled sdpa.
+    scale_f = float(scale) if scale is not None else None
     k_raw = _unwrap_repeat_kv(k_node)
     v_raw = _unwrap_repeat_kv(v_node)
     return (q_node, k_raw, v_raw, scale_f, None, attn_mask, None, is_causal)
@@ -823,6 +875,11 @@ def _ensure_dynamo_cache_limit() -> None:
 def lggpu_backend(gm: fx.GraphModule, example_inputs):
     """TorchDynamo backend registered under name 'lggpu'."""
     del example_inputs
+    # torch.ops.torch_lggpu.* has no autograd kernel, so fusing a graph that is
+    # being differentiated would silently drop or corrupt gradients.  Under
+    # grad the eager graph is correct and simply stays unfused.
+    if torch.is_grad_enabled():
+        return gm.forward
     _ensure_dynamo_cache_limit()
     return fuse_lggpu_graph(gm).forward
 

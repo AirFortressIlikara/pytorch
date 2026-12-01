@@ -112,9 +112,13 @@ def rope(q, cos, sin):
     return torch.ops.torch_lggpu.rope(q, cos, sin)
 
 
-def gqa_attention(q, k, v, scale: float = 0.0):
-    """Fused 8-core LSX UMA FlashDecoding GQA attention (no repeat_kv)."""
-    return torch.ops.torch_lggpu.gqa_attention(q, k, v, float(scale))
+def gqa_attention(q, k, v, scale: float | None = None):
+    """Fused 8-core LSX UMA FlashDecoding GQA attention (no repeat_kv).
+
+    `scale=None` keeps the 1/sqrt(head_dim) default; an explicit 0.0 is a real
+    scale (it used to be read as "not given").
+    """
+    return torch.ops.torch_lggpu.gqa_attention(q, k, v, None if scale is None else float(scale))
 
 # Read-only introspection helpers, re-exported so a probe does not have to reach into
 # _C.  pack_bytes() is the second copy of the weights that the GEMV pack cache keeps

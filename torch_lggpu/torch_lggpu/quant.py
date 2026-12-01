@@ -114,7 +114,11 @@ class Int8Linear(nn.Module):
         if bias is not None:
             self.register_buffer("bias", bias.detach().to(torch.float32).contiguous())
         else:
-            self.bias = None
+            # Registered rather than a plain attribute: loaders read a bias that
+            # arrives after its weight (the normal state_dict order) through the
+            # generic `attr in _buffers` branch, and an unregistered None made
+            # them drop it silently.
+            self.register_buffer("bias", None)
 
     @classmethod
     def from_quantized(
@@ -132,7 +136,7 @@ class Int8Linear(nn.Module):
         if bias is not None:
             obj.register_buffer("bias", bias.to(torch.float32).contiguous())
         else:
-            obj.bias = None
+            obj.register_buffer("bias", None)  # see Int8Linear.__init__
         return obj
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -210,7 +214,7 @@ class Int4Linear(nn.Module):
         if bias is not None:
             self.register_buffer("bias", bias.detach().to(torch.float32).contiguous())
         else:
-            self.bias = None
+            self.register_buffer("bias", None)  # see Int8Linear.__init__
 
     @classmethod
     def from_packed(
@@ -230,7 +234,7 @@ class Int4Linear(nn.Module):
         if bias is not None:
             obj.register_buffer("bias", bias.to(torch.float32).contiguous())
         else:
-            obj.bias = None
+            obj.register_buffer("bias", None)  # see Int8Linear.__init__
         return obj
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -347,7 +351,32 @@ class Int8Conv2d(nn.Module):
         if bias is not None:
             self.register_buffer("bias", bias.detach().to(torch.float32).contiguous())
         else:
-            self.bias = None
+            self.register_buffer("bias", None)  # see Int8Linear.__init__
+
+    @classmethod
+    def from_quantized(
+        cls,
+        weight_i8: torch.Tensor,
+        scale: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        stride: tuple[int, int] = (1, 1),
+        padding: tuple[int, int] = (0, 0),
+    ) -> "Int8Conv2d":
+        """Rebuild from an already-quantized weight (the cache path, mirroring Int8Linear)."""
+        obj = cls.__new__(cls)
+        nn.Module.__init__(obj)
+        obj.out_channels = int(weight_i8.shape[0])
+        obj.in_channels = int(weight_i8.shape[1])
+        obj.kernel_size = (int(weight_i8.shape[2]), int(weight_i8.shape[3]))
+        obj.stride = (int(stride[0]), int(stride[1]))
+        obj.padding = (int(padding[0]), int(padding[1]))
+        obj.register_buffer("weight", weight_i8.contiguous())
+        obj.register_buffer("scale", scale.to(torch.float32).contiguous())
+        if bias is not None:
+            obj.register_buffer("bias", bias.to(torch.float32).contiguous())
+        else:
+            obj.register_buffer("bias", None)
+        return obj
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return torch.ops.torch_lggpu.conv2d_int8pack(
