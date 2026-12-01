@@ -513,6 +513,37 @@ raise SystemExit(0 if rel <= 1e-4 else 1)
         return r.returncode == 0
     check("torch_lggpu.pack_in_place_ keeps GEMV", pack_in_place_refresh)
 
+    def fgemm_gid8_refused():
+        """LGGPU_TORCH_FGEMM_GID+W8 must not answer: the W=8 grid is wrong.
+
+        Measured 2026-12-01: with both envs mm(256,1024,256) returned abs_sum
+        1.03e+05 against the reference's 1.67e+06 and 1024^3 came out at rel 1.0.
+        The launcher now refuses the combination and falls back to the ticket
+        image, so the answer must match the CPU with the envs set.
+        """
+        import os
+        import subprocess
+        import sys
+
+        code = r"""
+import torch, torch_lggpu
+torch.manual_seed(0)
+a = torch.randn(256, 1024); b = torch.randn(1024, 256)
+dev = torch.mm(a.to("lggpu"), b.to("lggpu")).cpu()
+ref = a @ b
+rel = float((dev - ref).abs().max()) / (float(ref.abs().max()) + 1e-12)
+print(f"RESULT rel={rel:.3e}")
+raise SystemExit(0 if rel <= 1e-5 else 1)
+"""
+        env = dict(os.environ)
+        env["LGGPU_TORCH_FGEMM_GID"] = "1"
+        env["LGGPU_TORCH_FGEMM_W8"] = "1"
+        r = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=300
+        )
+        return r.returncode == 0
+    check("fgemm gid+W8 falls back instead of answering", fgemm_gid8_refused)
+
     def moe_inplace_vs_fresh():
         """A rewritten expert must not be served from the pack cache.
 

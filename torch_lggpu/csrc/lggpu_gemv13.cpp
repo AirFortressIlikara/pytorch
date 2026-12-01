@@ -618,6 +618,16 @@ bool LaunchFGemm32(
   // is blocks/W; with W=1 it is the block count.
   if (gid_mode && (geom.blocks % static_cast<uint32_t>(gid_waves)) != 0)
     return false;
+  if (gid_mode && gid_waves > 1) {
+    /* Measured on LG200 2026-12-01 with fgemm32_gid8_k1024.lgb: the W=8 shape
+     * (grid 32*8*blocks, 256 threads) computes wrong results -- 256x1024x256
+     * returned abs_sum 1.03e+05 against the reference's 1.67e+06, and 1024^3
+     * came out at rel 1.0, while W=1 on the same image is exact.  This driver
+     * reports get_global_id wave-relative, so "wave index / 32" is not the
+     * block a wave covers; until that mapping is derived from the image, refuse
+     * the combination and let the caller fall back to the ticket path. */
+    return false;
+  }
   // The ticket shape is the provider's: waves = blocks (each wave claims one
   // ticket), so the record has ONE entry and the grid carries 32 * blocks
   // work-items -- lggpu_kcd_f32.cc: "Waves run concurrently and each visits
