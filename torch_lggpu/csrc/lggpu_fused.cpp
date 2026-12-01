@@ -769,6 +769,9 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
   const ::at::Tensor x = x_in.is_contiguous() ? x_in : x_in.contiguous();
   const ::at::Tensor w = w_in.is_contiguous() ? w_in : w_in.contiguous();
   const ::at::Tensor s = s_in.is_contiguous() ? s_in : s_in.contiguous();
+  // The u4 pack cache keys on the weight's address, which an in-place update
+  // leaves alone; the version counter is what moves.
+  NoteWeightVersion(w.data_ptr(), LggpuTensorVersion(w));
   ::at::Tensor out = x.is_privateuseone() ? empty_memory_format(
                                                 {m, n},
                                                 ::at::kFloat,
@@ -933,6 +936,8 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
   const ::at::Tensor x = x_in.is_contiguous() ? x_in : x_in.contiguous();
   const ::at::Tensor w = w_in.is_contiguous() ? w_in : w_in.contiguous();
   const ::at::Tensor s = s_in.is_contiguous() ? s_in : s_in.contiguous();
+  // g_conv_i8_cache keys on the weight's address; a rewritten weight keeps it.
+  NoteWeightVersion(w.data_ptr(), LggpuTensorVersion(w));
   const int64_t N = x.size(0), IC = x.size(1), H = x.size(2), W = x.size(3);
   const int64_t OC = w.size(0), KH = w.size(2), KW = w.size(3);
   const int64_t OH = (H + 2 * ph - KH) / sh + 1;

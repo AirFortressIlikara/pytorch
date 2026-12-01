@@ -654,14 +654,10 @@ bool EnsureG7(BoCtx** bo, size_t* have, size_t want) {
   return true;
 }
 
-// Invalidate and reclaim any GEMV pack cache / in-place entries whose source
-// weight lives inside a BO that is being freed or recycled by the tensor
-// allocator.
-void InvalidateGemv7PacksForBo(const BoCtx* bo) {
-  if (bo == nullptr || bo->cpu == nullptr || bo->size == 0)
-    return;
-  const uintptr_t lo = reinterpret_cast<uintptr_t>(bo->cpu);
-  const uintptr_t hi = lo + static_cast<uintptr_t>(bo->size);
+// Drop every pack cache / in-place entry whose source weight lives inside
+// [lo, hi).  Two callers: the allocator (a BO is being freed or recycled) and
+// NoteWeightVersion (a weight was rewritten without moving).
+static void InvalidateWeightRange(uintptr_t lo, uintptr_t hi) {
   for (size_t i = 0; i < g_gemv7.packs.size();) {
     const uintptr_t wp = reinterpret_cast<uintptr_t>(g_gemv7.packs[i].w);
     if (wp >= lo && wp < hi) {
@@ -727,6 +723,43 @@ void InvalidateGemv7PacksForBo(const BoCtx* bo) {
     g_gemv.last_w = nullptr;
     g_gemv.last_n = 0;
     g_gemv.last_k = 0;
+  }
+}
+
+void InvalidateGemv7PacksForBo(const BoCtx* bo) {
+  if (bo == nullptr || bo->cpu == nullptr || bo->size == 0)
+    return;
+  const uintptr_t lo = reinterpret_cast<uintptr_t>(bo->cpu);
+  InvalidateWeightRange(lo, lo + static_cast<uintptr_t>(bo->size));
+}
+
+std::mutex g_w_ver_mu;
+std::unordered_map<const void*, uint32_t> g_w_ver;
+
+// An in-place update (w.copy_(...)) keeps the address and the shape, which is
+// all of these caches key on; the version counter is the only evidence that the
+// bytes moved.  Record it per address and drop that address's entries when it
+// changes.  Measured on LG200 with LGGPU_TORCH_GEMV=1: after one copy_ both the
+// v6 staging stamp and the v7 pack answered rel 1.56 instead of the reference.
+void NoteWeightVersion(const void* p, uint32_t ver) {
+  if (p == nullptr)
+    return;
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock(g_w_ver_mu);
+    auto it = g_w_ver.find(p);
+    if (it == g_w_ver.end()) {
+      g_w_ver.emplace(p, ver);
+      return;
+    }
+    if (it->second != ver) {
+      it->second = ver;
+      changed = true;
+    }
+  }
+  if (changed) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+    InvalidateWeightRange(at, at + 1);
   }
 }
 

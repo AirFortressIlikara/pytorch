@@ -339,6 +339,8 @@ at::Tensor mm_tensor(const at::Tensor& self, const at::Tensor& mat2) {
       self.size(0) > 0 && mat2.size(1) > 0;
   if (ok) {
     const int64_t m = self.size(0), k = self.size(1), n = mat2.size(1);
+    // The pack caches key on the weight's address; an in-place update keeps it.
+    NoteWeightVersion(mat2.data_ptr(), LggpuTensorVersion(mat2));
     const int64_t m_pad = ((m + 63) / 64) * 64;
     if (m >= 64 && (n % 64) == 0 && device_preferred_fp32_gemm(m_pad, k, n)) {
       const BoCtx* a = BoOf(self);
@@ -476,6 +478,9 @@ at::Tensor weight_int8pack_mm_tensor(
       self.size(0) > 0 && mat2.size(0) > 0 && scales.numel() == mat2.size(0);
   if (ok) {
     const int64_t m = self.size(0), k = self.size(1), n = mat2.size(0);
+    // Same address-keyed caches as mm_tensor: drop the entries for this weight
+    // if it was rewritten in place since the last pack.
+    NoteWeightVersion(mat2.data_ptr(), LggpuTensorVersion(mat2));
     at::Tensor out = at::empty({m, n}, self.options());
     const BoCtx* a = BoOf(self);
     const BoCtx* w = BoOf(mat2);
