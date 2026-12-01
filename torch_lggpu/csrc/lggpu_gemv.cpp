@@ -715,6 +715,19 @@ void InvalidateGemv7PacksForBo(const BoCtx* bo) {
   g_fp32_tp_cache.invalidate_range(lo, hi);
   g_gemm32_b_cache.invalidate_range(lo, hi);
   InvalidateConvI8CacheForRange(lo, hi);
+  // The row-cooperative GEMV stages the weight in a private BO and skips the
+  // upload while the same source pointer and shape come back (g_gemv.last_w).
+  // The pool hands this VA to the next allocation, so a free inside that range
+  // has to drop the stamp: otherwise a new weight at the old address is never
+  // uploaded and the kernel reads the previous weight's bytes.  Measured with
+  // LGGPU_TORCH_GEMV=1 LGGPU_TORCH_GEMV_KERNEL=v6 on LG200: three trials that
+  // reused 0x7f852f0000 returned rel 1.56-2.08 against the CPU reference.
+  const uintptr_t lw = reinterpret_cast<uintptr_t>(g_gemv.last_w);
+  if (g_gemv.last_w != nullptr && lw >= lo && lw < hi) {
+    g_gemv.last_w = nullptr;
+    g_gemv.last_n = 0;
+    g_gemv.last_k = 0;
+  }
 }
 
 bool Gemv7SlotGeometry(
