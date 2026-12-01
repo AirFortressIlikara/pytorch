@@ -1155,8 +1155,11 @@ struct LggpuAllocator final : c10::Allocator {
     // Under async/deferred mode a dispatch that writes this BO may still be
     // queued; returning it to the pool would let the next allocation claim the
     // same VA while the old kernel is still running (the MoE pack UAF).  Drain
-    // only when a still-armed dispatch names this allocation -- draining on
-    // every free serialised async mode (8 tiny adds took 265 ms).
+    // only when a still-armed dispatch names this allocation.  Measured
+    // 2026-12-01: the unconditional drain was NOT expensive when the ring is
+    // empty (13.4 us per free either way), so this narrows a correctness-relevant
+    // wait rather than buying throughput; the 265 ms figure from the early probe
+    // was a genuinely needed drain, not serialisation.
     if (LggpuBoFreeNeedsDrain(bo))
       lggpu_torch_synchronize();
     InvalidateGemv7PacksForBo(bo);
