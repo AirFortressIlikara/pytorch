@@ -480,21 +480,32 @@ def from_gguf_lggpu(
                 elif mod_name.endswith("self_attn.k_proj"):
                     w = _uninterleave_llama(w, n_kv)
 
-            if attr == "weight" and isinstance(target_mod, nn.Embedding) and host_fp16_embed:
-                emb = HostFP16Embedding(w, out_device=device, padding_idx=target_mod.padding_idx)
-                parent, child_attr = _get_parent_and_attr(model, mod_name)
-                setattr(parent, child_attr, emb)
-                mod_map[mod_name] = emb
+            if attr == "weight" and isinstance(target_mod, nn.Embedding):
+                # Tied output head: with no output.weight in the file the head
+                # shares this matrix.  This used to run only on the
+                # host_fp16_embed path, so with that off -- or with a head too
+                # small to quantize -- lm_head.weight stayed on meta and the
+                # first forward failed.
                 if "output.weight" not in tensors and "lm_head" in mod_map:
                     lm_mod = mod_map["lm_head"]
-                    if isinstance(lm_mod, nn.Linear) and lm_mod.in_features >= min_in_features:
-                        q_lm = _make_quant_linear(w, None, quant, group_size, device)
+                    if isinstance(lm_mod, nn.Linear):
                         p_lm, a_lm = _get_parent_and_attr(model, "lm_head")
-                        setattr(p_lm, a_lm, q_lm)
-                        mod_map["lm_head"] = q_lm
-                        quantized_mods["lm_head"] = q_lm
-                del w
-                continue
+                        if lm_mod.in_features >= min_in_features:
+                            q_lm = _make_quant_linear(w, None, quant, group_size, device)
+                            setattr(p_lm, a_lm, q_lm)
+                            mod_map["lm_head"] = q_lm
+                            quantized_mods["lm_head"] = q_lm
+                        else:
+                            lm_mod._parameters["weight"] = nn.Parameter(
+                                w.contiguous().to(device), requires_grad=False)
+                if host_fp16_embed:
+                    emb = HostFP16Embedding(
+                        w, out_device=device, padding_idx=target_mod.padding_idx)
+                    parent, child_attr = _get_parent_and_attr(model, mod_name)
+                    setattr(parent, child_attr, emb)
+                    mod_map[mod_name] = emb
+                    del w
+                    continue
 
             if isinstance(target_mod, nn.Linear) and target_mod.in_features >= min_in_features:
                 if attr == "bias":

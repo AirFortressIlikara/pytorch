@@ -480,6 +480,20 @@ def save_quantized_cache(model: nn.Module, cache_path: str | os.PathLike) -> Non
             tensors[f"{mod_name}.scale"] = mod.scale.detach().cpu()
             if mod.bias is not None:
                 tensors[f"{mod_name}.bias"] = mod.bias.detach().cpu()
+        elif isinstance(mod, Int8Conv2d):
+            if mod_name in covered_mods:
+                continue
+            covered_mods.add(mod_name)
+            spec[mod_name] = {
+                "type": "int8_conv",
+                "has_bias": mod.bias is not None,
+                "stride": [int(mod.stride[0]), int(mod.stride[1])],
+                "padding": [int(mod.padding[0]), int(mod.padding[1])],
+            }
+            tensors[f"{mod_name}.weight"] = mod.weight.detach().cpu()
+            tensors[f"{mod_name}.scale"] = mod.scale.detach().cpu()
+            if mod.bias is not None:
+                tensors[f"{mod_name}.bias"] = mod.bias.detach().cpu()
         elif isinstance(mod, HostFP16Embedding):
             covered_mods.add(mod_name)
             spec[mod_name] = {
@@ -548,6 +562,24 @@ def load_quantized_cache_(
                     b = sf.get_tensor(f"{mod_name}.bias").to(device)
                     consumed.add(f"{mod_name}.bias")
                 qm = Int8Linear.from_quantized(wi, sc, b)
+                setattr(parent, attr, qm)
+                mod_map[mod_name] = qm
+                stats["quant_linear"] += 1
+            elif t == "int8_conv":
+                wi = sf.get_tensor(f"{mod_name}.weight").to(device)
+                sc = sf.get_tensor(f"{mod_name}.scale").to(device)
+                consumed.update((f"{mod_name}.weight", f"{mod_name}.scale"))
+                b = None
+                if info.get("has_bias"):
+                    b = sf.get_tensor(f"{mod_name}.bias").to(device)
+                    consumed.add(f"{mod_name}.bias")
+                qm = Int8Conv2d.from_quantized(
+                    wi,
+                    sc,
+                    b,
+                    stride=tuple(info.get("stride", (1, 1))),
+                    padding=tuple(info.get("padding", (0, 0))),
+                )
                 setattr(parent, attr, qm)
                 mod_map[mod_name] = qm
                 stats["quant_linear"] += 1

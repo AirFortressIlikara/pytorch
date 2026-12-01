@@ -36,6 +36,10 @@ try:
 except ImportError:  # Allow `--help` without HuggingFace installed
     AutoModelForCausalLM = AutoTokenizer = StaticCache = None
 
+# One chat request, not a file upload: a 1 MiB cap keeps a single POST from
+# exhausting the 5 GiB board before the JSON parser ever runs.
+MAX_REQUEST_BYTES = 1 << 20
+
 
 class LggpuEngine:
     def __init__(
@@ -118,6 +122,10 @@ class LggpuEngine:
             ids = ids[-max_prompt:]
         prompt_tokens = len(ids)
 
+        # The GPU lock is taken per model call, not across the generator: a
+        # slow or disconnected SSE client blocks inside wfile.write(), and
+        # holding the lock across a yield would stall every other request (and
+        # the health endpoint) for as long as that write takes.
         with self.lock, torch.no_grad():
             input_ids = torch.tensor([ids], dtype=torch.long, device="lggpu")
             cache_len = min(self.max_cache_len, prompt_tokens + max_tokens + 8)
@@ -140,47 +148,53 @@ class LggpuEngine:
             pos = prompt_tokens
             gen_ids: list[int] = []
             emitted = ""
-            t_d0 = time.perf_counter()
 
-            while len(gen_ids) < max_tokens and nxt_id not in self.eos_ids:
-                gen_ids.append(nxt_id)
-                full = self.tok.decode(gen_ids, skip_special_tokens=True)
-                if not full.endswith("\ufffd") and len(full) > len(emitted):
-                    delta = full[len(emitted) :]
-                    emitted = full
-                    yield {"delta": delta, "finish_reason": None, "prompt_tokens": prompt_tokens, "completion_tokens": len(gen_ids)}
-                if len(gen_ids) >= max_tokens or pos >= cache_len - 1:
-                    break
+        decode_s = 0.0
+        while len(gen_ids) < max_tokens and nxt_id not in self.eos_ids:
+            gen_ids.append(nxt_id)
+            full = self.tok.decode(gen_ids, skip_special_tokens=True)
+            if not full.endswith("\ufffd") and len(full) > len(emitted):
+                delta = full[len(emitted) :]
+                emitted = full
+                yield {"delta": delta, "finish_reason": None, "prompt_tokens": prompt_tokens, "completion_tokens": len(gen_ids)}
+            if len(gen_ids) >= max_tokens or pos >= cache_len - 1:
+                break
+            with self.lock, torch.no_grad():
+                t_step = time.perf_counter()
                 cpos = torch.tensor([pos], dtype=torch.long, device="lggpu")
                 nxt_t = torch.tensor([[nxt_id]], dtype=torch.long, device="lggpu")
                 out = self.model(input_ids=nxt_t, past_key_values=cache, cache_position=cpos, use_cache=True)
                 nxt_id = _sample(out.logits[0, -1])
+                decode_s += time.perf_counter() - t_step
                 pos += 1
 
-            # Flush any trailing text
-            full = self.tok.decode(gen_ids, skip_special_tokens=True)
-            if len(full) > len(emitted):
-                yield {
-                    "delta": full[len(emitted) :],
-                    "finish_reason": None,
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": len(gen_ids),
-                }
-
-            dec_ms = (time.perf_counter() - t_d0) * 1e3
-            finish = "stop" if nxt_id in self.eos_ids else "length"
+        # Flush any trailing text
+        full = self.tok.decode(gen_ids, skip_special_tokens=True)
+        if len(full) > len(emitted):
             yield {
-                "delta": "",
-                "finish_reason": finish,
+                "delta": full[len(emitted) :],
+                "finish_reason": None,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": len(gen_ids),
-                "prefill_ms": prefill_ms,
-                "decode_tps": (len(gen_ids) * 1000.0 / dec_ms) if dec_ms > 0 else 0.0,
             }
+
+        finish = "stop" if nxt_id in self.eos_ids else "length"
+        yield {
+            "delta": "",
+            "finish_reason": finish,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": len(gen_ids),
+            "prefill_ms": prefill_ms,
+            "decode_tps": (len(gen_ids) / decode_s) if decode_s > 0 else 0.0,
+        }
 
 
 def make_handler(engine: LggpuEngine):
     class Handler(BaseHTTPRequestHandler):
+        # A stalled client must not pin a worker thread (and its socket)
+        # forever; StreamRequestHandler applies this to the connection.
+        timeout = 30
+
         def log_message(self, fmt, *args):
             sys_line = f"[http] {self.address_string()} - {fmt % args}"
             print(sys_line, flush=True)
@@ -203,7 +217,10 @@ def make_handler(engine: LggpuEngine):
 
         def do_GET(self):
             if self.path == "/health":
-                _, _, _, v_pack = torch_lggpu.vram_state()
+                # vram_state() walks the C++ pool's counters; take the engine
+                # lock so this GET cannot race a pack allocation.
+                with engine.lock:
+                    _, _, _, v_pack = torch_lggpu.vram_state()
                 self._send_json(200, {"status": "ok", "model": engine.model_name, "vram_pack_mib": round(v_pack / (1 << 20), 1)})
             elif self.path == "/v1/models":
                 self._send_json(
@@ -227,7 +244,17 @@ def make_handler(engine: LggpuEngine):
             if self.path != "/v1/chat/completions":
                 self._send_json(404, {"error": f"Unknown path {self.path}"})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "bad Content-Length"})
+                return
+            if length < 0 or length > MAX_REQUEST_BYTES:
+                self._send_json(
+                    413,
+                    {"error": f"body {length} bytes, limit {MAX_REQUEST_BYTES}"},
+                )
+                return
             raw = self.rfile.read(length)
             try:
                 req = json.loads(raw.decode("utf-8"))
@@ -235,20 +262,58 @@ def make_handler(engine: LggpuEngine):
                 self._send_json(400, {"error": f"Invalid JSON: {e}"})
                 return
 
+            if not isinstance(req, dict):
+                self._send_json(400, {"error": "body must be a JSON object"})
+                return
             messages = req.get("messages") or []
-            max_tokens = int(req.get("max_tokens") or 256)
-            temperature = float(req.get("temperature") or 0.0)
+            if not isinstance(messages, list) or not all(
+                isinstance(m, dict) for m in messages
+            ):
+                self._send_json(400, {"error": "messages must be a list of objects"})
+                return
+            if not messages:
+                self._send_json(400, {"error": "messages must not be empty"})
+                return
+            try:
+                max_tokens = int(req.get("max_tokens") or 256)
+                temperature = float(req.get("temperature") or 0.0)
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "max_tokens and temperature must be numbers"})
+                return
+            # A zero/negative cache_len used to reach StaticCache; a NaN or
+            # negative temperature reached multinomial.
+            max_tokens = max(1, min(max_tokens, engine.max_cache_len - 32))
+            if not (temperature >= 0.0):
+                temperature = 0.0
             stream = bool(req.get("stream", False))
             cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
 
             if stream:
+                # Start generating BEFORE the 200: an empty prompt or an OOM in
+                # prefill then still has a status code to report, instead of a
+                # half-written SSE stream that ends without data.
+                gen = engine.generate_stream(
+                    messages, max_tokens=max_tokens, temperature=temperature)
+                try:
+                    first = next(gen)
+                except StopIteration:
+                    first = None
+                except Exception as exc:
+                    self._send_json(400, {"error": f"generation failed: {exc}"})
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
-                for ev in engine.generate_stream(messages, max_tokens=max_tokens, temperature=temperature):
+
+                def _events():
+                    if first is not None:
+                        yield first
+                    yield from gen
+
+                for ev in _events():
                     chunk = {
                         "id": cid,
                         "object": "chat.completion.chunk",
@@ -306,10 +371,11 @@ def main():
     ap.add_argument("--model-name", default=None)
     ap.add_argument("--cache-path", default=None, help="Optional pre-quantized safetensors cache (~2s startup)")
     ap.add_argument("--quant", default="int4", choices=["int4", "int8"])
-    ap.add_argument("--fp16-kv", action="store_true", default=True)
+    ap.add_argument("--fp16-kv", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--max-cache-len", type=int, default=8192)
     ap.add_argument("--thinking", action="store_true")
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="bind address; use 0.0.0.0 --host to expose it (there is no auth)")
     ap.add_argument("--port", type=int, default=8000)
     args = ap.parse_args()
 

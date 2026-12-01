@@ -102,7 +102,11 @@ def _fuse_swiglu_mlp_module(mod: nn.Module) -> bool:
     is_gelu = "gelu" in act_name
     if not (is_silu or is_gelu):
         return False
-    gelu_tanh = ("tanh" in act_name) or ("newgelu" in act_name) or ("quickgelu" in act_name)
+    # QuickGELU is x * sigmoid(1.702x), not a GELU approximation: running it
+    # through the tanh-GELU kernel changes the numbers, so it stays unfused.
+    if "quickgelu" in act_name:
+        return False
+    gelu_tanh = ("tanh" in act_name) or ("newgelu" in act_name)
 
     # Case A: Pre-merged `gate_up_proj` + `down_proj` (e.g. Phi-3 / Phi-4)
     if hasattr(mod, "gate_up_proj") and isinstance(mod.gate_up_proj, (Int4Linear, Int8Linear)):
