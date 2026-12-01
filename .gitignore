@@ -410,3 +410,12 @@ CLAUDE.local.md
 /debug_*.py
 CLAUDE_CONTEXT/
 /.claude/settings.local.json
+
+# torch_lggpu build, staging, and kernel binaries
+/torch_lggpu/obj/
+/torch_lggpu/build/
+/torch_lggpu/dist/
+/torch_lggpu/pkg/
+/torch_lggpu/torch_lggpu/_C.so
+*.lgb
+*.whl

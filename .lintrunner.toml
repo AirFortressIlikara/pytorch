@@ -90,6 +90,9 @@ include_patterns = [
     'torch/headeronly/**/*.h',
     'test/cpp/**/*.h',
     'test/cpp/**/*.cpp',
+    'torch_lggpu/csrc/**/*.c',
+    'torch_lggpu/csrc/**/*.h',
+    'torch_lggpu/csrc/**/*.cpp',
 ]
 exclude_patterns = [
     'aten/src/ATen/native/vulkan/api/vk_mem_alloc.h',
