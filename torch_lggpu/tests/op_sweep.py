@@ -1,0 +1,441 @@
+"""Correctness sweep for every operator this backend registers.
+
+Why: bench_ops.py checks three fixed shapes, and the two silent-wrong-value bugs
+this backend has had so far (add returning a 1-D tensor regardless of input rank,
+and the argument-count/ticket mismatch) were both invisible to it.  On this
+hardware a wrong dispatch does not necessarily error -- it can hang or, worse,
+return plausible numbers -- so the cheap insurance is a battery that compares
+device against CPU over a spread of shapes, ranks, views and scalars.
+
+The reference is always the CPU kernel for the SAME expression on host tensors,
+and the tolerance is per op:
+  * add / mul / sub / relu are elementwise, so they must be BIT-equal (tol 0);
+  * mm / addmm / _int_mm / _weight_int8pack_mm change the accumulation order
+    (tiles, K-chunks), so they are compared relative to the output scale with a
+    tolerance far below the device's measured error (1e-5 for the fp32 GEMMs,
+    1e-4 for the int8 ones, whose sums are integers of larger magnitude).
+
+Cases are named so a failure says what to fix, and every case that is EXPECTED to
+fall back is marked -- a fallback is still checked for correctness, only the path
+differs.
+
+    carrier  = LG200
+    submit   = KCD dispatch when the case is on the device, cpu_fallback otherwise
+    kernel   = whatever the case's shape selects (printed in the summary line)
+
+Run on the board:
+    LD_LIBRARY_PATH=~/pkg/torch/lib PYTHONPATH=~/pkg python3 op_sweep.py
+"""
+
+import sys
+
+import torch
+import torch_lggpu  # noqa: F401  (registers the lggpu backend)
+
+CASES = []
+# Cases whose contract is "must be rejected": a silent acceptance here would be
+# a wrong-value path (group_size odd breaks the nibble addressing; odd k cannot
+# even be expressed as 2 * packed_width).
+RAISE_CASES = []
+# Cases with a value-level contract that the (dev, cpu) comparison cannot state,
+# e.g. "the result must contain NaN".  fn() returns True for pass.
+CHECKS = []
+
+
+def raises(name, fn):
+    RAISE_CASES.append((name, fn))
+
+
+def check(name, fn):
+    CHECKS.append((name, fn))
+
+
+def case(name, fn, tol, note=""):
+    CASES.append((name, fn, tol, note))
+
+
+def rel_of(dev, cpu):
+    scale = float(cpu.abs().max())
+    if scale == 0.0:
+        return 0.0 if float(dev.abs().max()) == 0.0 else float("inf")
+    return float((dev - cpu).abs().max()) / scale
+
+
+# ---------------------------------------------------------------- elementwise
+def elementwise():
+    for opname, op in (("add", torch.add), ("mul", torch.mul), ("sub", torch.sub)):
+        for shape in ((65536,), (1, 1536), (2, 3, 512), (1, 17920)):
+            def f(op=op, shape=shape):
+                a = torch.randn(*shape, device="lggpu")
+                b = torch.randn(*shape, device="lggpu")
+                return op(a, b).cpu(), op(a.cpu(), b.cpu())
+            case(f"{opname} {shape}", f, 0.0)
+        def f_odd(op=op):
+            a = torch.randn(1000, device="lggpu")
+            b = torch.randn(1000, device="lggpu")
+            return op(a, b).cpu(), op(a.cpu(), b.cpu())
+        case(f"{opname} 1000 (numel%32!=0, host)", f_odd, 0.0)
+
+    def f_alpha():
+        a = torch.randn(4096, device="lggpu")
+        b = torch.randn(4096, device="lggpu")
+        return torch.add(a, b, alpha=2.0).cpu(), torch.add(a.cpu(), b.cpu(), alpha=2.0)
+    case("add alpha=2 (host)", f_alpha, 0.0)
+
+    def f_view():
+        base = torch.randn(2, 8192, device="lggpu")
+        v = base[1]                      # storage_offset 8192, still contiguous
+        return (v * 1.0).cpu(), (base.cpu()[1] * 1.0)
+    case("mul on a view (storage_offset)", f_view, 0.0)
+
+    def f_transposed():
+        a = torch.randn(512, 512, device="lggpu").t()   # non-contiguous
+        b = torch.randn(512, 512, device="lggpu").t()
+        return (a * b).cpu(), (a.cpu() * b.cpu())
+    case("mul transposed (non-contiguous, host)", f_transposed, 0.0)
+
+    def f_relu():
+        a = torch.randn(1, 8960, device="lggpu")
+        return torch.relu(a).cpu(), torch.relu(a.cpu())
+    case("relu (1,8960)", f_relu, 0.0)
+
+    def f_broadcast_numel_equal():
+        # EQUAL NUMEL, DIFFERENT SHAPES: [1536] * [1,1536].  The device path used to
+        # accept this (it checked numel, not shape) and return empty_like(self), i.e. a
+        # 1-D tensor -- the same class of bug as `add` returning 1-D, one broadcast
+        # away.  Found by the end-to-end model probe inside RMSNorm's `weight * hidden`
+        # (G7-perf.md 33).
+        w = torch.randn(1536, device="lggpu")
+        x = torch.randn(1, 1536, device="lggpu")
+        return (w * x).cpu(), w.cpu() * x.cpu()
+    case("mul [1536]x[1,1536] (broadcast, equal numel)", f_broadcast_numel_equal, 0.0)
+
+    def f_broadcast_rowwise():
+        # The next step out: [2,1536] + [1536] is NOT equal-numel, so it must fall back.
+        a = torch.randn(2, 1536, device="lggpu")
+        b = torch.randn(1536, device="lggpu")
+        return (a + b).cpu(), a.cpu() + b.cpu()
+    case("add [2,1536]+[1536] (broadcast, host)", f_broadcast_rowwise, 0.0)
+
+
+# ---------------------------------------------------------------- fp32 GEMM
+def gemms():
+    for m, n, k in ((256, 256, 2048), (256, 256, 2049), (256, 256, 4096),
+                    (1024, 1024, 1024), (128, 128, 128), (64, 64, 64), (96, 96, 96)):
+        def f(m=m, n=n, k=k):
+            a = torch.randn(m, k, device="lggpu")
+            b = torch.randn(k, n, device="lggpu")
+            return torch.mm(a, b).cpu(), torch.mm(a.cpu(), b.cpu())
+        note = "" if (m % 64 == 0 and n % 64 == 0) else " (host: 64-multiple gate)"
+        case(f"mm {m}x{n}x{k}{note}", f, 1e-5)
+
+    def f_btransposed():
+        m, n, k = 256, 256, 1536
+        a = torch.randn(m, k, device="lggpu")
+        w = torch.randn(n, k, device="lggpu")            # nn.Linear's layout
+        return torch.mm(a, w.t()).cpu(), torch.mm(a.cpu(), w.cpu().t())
+    case("mm transposed B (Linear layout)", f_btransposed, 1e-5)
+
+    def f_addmm_vec():
+        m, n, k = 512, 512, 512
+        a = torch.randn(m, k, device="lggpu")
+        w = torch.randn(n, k, device="lggpu")
+        bias = torch.randn(n, device="lggpu")
+        return (torch.addmm(bias, a, w.t()).cpu(),
+                torch.addmm(bias.cpu(), a.cpu(), w.cpu().t()))
+    case("addmm bias[n] (Linear)", f_addmm_vec, 1e-5)
+
+    def f_addmm_mat():
+        m, n, k = 128, 128, 512
+        a = torch.randn(m, k, device="lggpu")
+        b = torch.randn(k, n, device="lggpu")
+        bias = torch.randn(m, n, device="lggpu")
+        return (torch.addmm(bias, a, b).cpu(), torch.addmm(bias.cpu(), a.cpu(), b.cpu()))
+    case("addmm bias[m,n]", f_addmm_mat, 1e-5)
+
+    def f_addmm_beta():
+        m, n, k = 128, 128, 512
+        a = torch.randn(m, k, device="lggpu")
+        b = torch.randn(k, n, device="lggpu")
+        bias = torch.randn(n, device="lggpu")
+        return (torch.addmm(bias, a, b, beta=2.0).cpu(),
+                torch.addmm(bias.cpu(), a.cpu(), b.cpu(), beta=2.0))
+    case("addmm beta=2 (host)", f_addmm_beta, 1e-5)
+
+
+# ---------------------------------------------------------------- int8
+def int_ops():
+    for m, n, k in ((256, 256, 256), (64, 64, 64), (1, 1024, 1024), (48, 1024, 48)):
+        def f(m=m, n=n, k=k):
+            a = torch.randint(-128, 127, (m, k), dtype=torch.int8, device="lggpu")
+            b = torch.randint(-128, 127, (k, n), dtype=torch.int8, device="lggpu")
+            return torch._int_mm(a, b).cpu(), torch._int_mm(a.cpu(), b.cpu())
+        case(f"_int_mm {m}x{n}x{k}", f, 1e-4)
+
+    for k, n in ((1024, 1024), (1536, 8960), (1536, 2048)):
+        def f(k=k, n=n):
+            x = torch.randn(1, k, device="lggpu")
+            w = torch.randint(-128, 127, (n, k), dtype=torch.int8, device="lggpu")
+            s = torch.rand(n, device="lggpu") * 0.01
+            return (torch._weight_int8pack_mm(x, w, s).cpu(),
+                    torch._weight_int8pack_mm(x.cpu(), w.cpu(), s.cpu()))
+        case(f"_weight_int8pack_mm 1x{k}x{n}", f, 1e-4)
+
+    def f_wview():
+        # The GEMV launcher used to take the weight BO's base pointer and ignore
+        # storage_offset, so a ROW-SLICED weight silently used the wrong rows.
+        # This case is the one that catches it.
+        k, n, pad = 1024, 2048, 64
+        base = torch.randint(-128, 127, (n + pad, k), dtype=torch.int8)
+        sbase = torch.rand(n + pad) * 0.01
+        wd = base.to("lggpu")[pad:]
+        sd = sbase.to("lggpu")[pad:]
+        x = torch.randn(1, k, device="lggpu")
+        return (torch._weight_int8pack_mm(x, wd, sd).cpu(),
+                torch._weight_int8pack_mm(x.cpu(), base[pad:], sbase[pad:]))
+    case("_weight_int8pack_mm weight row-view (storage_offset)", f_wview, 1e-4)
+
+    def f_wcol():
+        # Same class, on the ACTIVATION: a column view is contiguous with a
+        # storage_offset, and the GEMV launcher reads it directly.
+        k, kk = 1024, 64
+        xbase = torch.randn(1, k + kk, device="lggpu")
+        xv = xbase[:, kk:]
+        w = torch.randint(-128, 127, (512, k), dtype=torch.int8, device="lggpu")
+        s = torch.rand(512, device="lggpu") * 0.01
+        return (torch._weight_int8pack_mm(xv, w, s).cpu(),
+                torch._weight_int8pack_mm(xbase.cpu()[:, kk:], w.cpu(), s.cpu()))
+    case("_weight_int8pack_mm activation column-view", f_wcol, 1e-4)
+
+    def f_imview():
+        # _int_mm packs both operands on the host, so a sliced int8 operand has
+        # to be offset before the packer runs.
+        m, n, k, pad = 128, 128, 256, 64
+        abase = torch.randint(-128, 127, (m + pad, k), dtype=torch.int8)
+        av = abase.to("lggpu")[pad:]
+        b = torch.randint(-128, 127, (k, n), dtype=torch.int8, device="lggpu")
+        return (torch._int_mm(av, b).cpu(), torch._int_mm(abase[pad:], b.cpu()))
+    case("_int_mm A row-view (storage_offset)", f_imview, 1e-4)
+
+
+# ---------------------------------------------------------------- gather
+def gathers():
+    for isint, nidx in ((False, 1), (False, 64), (True, 1), (True, 64)):
+        def f(isint=isint, nidx=nidx):
+            rows, cols = 4096, 1536
+            tab = (torch.randint(-128, 127, (rows, cols), dtype=torch.int8) if isint
+                   else torch.randn(rows, cols))
+            idx = torch.randint(0, rows, (nidx,))
+            tabd, idxd = tab.to("lggpu"), idx.to("lggpu")
+            return (torch.index_select(tabd, 0, idxd).cpu(), torch.index_select(tab, 0, idx))
+        tag = "int8" if isint else "f32"
+        case(f"index_select {tag} {nidx} row(s) of 4096x1536", f, 0.0)
+
+    def f_embed():
+        # The shape nn.Embedding actually produces, plus the view it returns.
+        vocab, hid = 151936, 1536
+        w = torch.randn(vocab, hid).to("lggpu")
+        ids = torch.tensor([[7, 42, 999]])
+        return (torch.nn.functional.embedding(ids.to("lggpu"), w).cpu(),
+                torch.nn.functional.embedding(ids, w.cpu()))
+    case("F.embedding 3 ids from 151936x1536 (f32)", f_embed, 0.0)
+
+
+# ---------------------------------------------------------------- concat
+def concats():
+    def f_kv():
+        # The decode KV-cache append: cat along a middle dim, 12 outer blocks.
+        # All three lengths are checked (flattened, since their shapes differ).
+        dev_parts, cpu_parts = [], []
+        for t in (1, 7, 64):
+            past = torch.randn(1, 12, t, 128, device="lggpu")
+            new = torch.randn(1, 12, 1, 128, device="lggpu")
+            dev_parts.append(torch.cat([past, new], dim=2).cpu().reshape(-1))
+            cpu_parts.append(torch.cat([past.cpu(), new.cpu()], dim=2).reshape(-1))
+        return torch.cat(dev_parts), torch.cat(cpu_parts)
+    case("cat KV cache [1,12,t,128] dim=2 (t=1,7,64)", f_kv, 0.0)
+
+    def f_dim0():
+        a = torch.randn(64, 32, device="lggpu")
+        b = torch.randn(17, 32, device="lggpu")   # ragged along the cat dim
+        c = torch.randn(3, 32, device="lggpu")
+        return (torch.cat([a, b, c], dim=0).cpu(), torch.cat([a.cpu(), b.cpu(), c.cpu()], dim=0))
+    case("cat 3 tensors dim=0 (ragged)", f_dim0, 0.0)
+
+    def f_dim_last():
+        a = torch.randn(4, 8, device="lggpu")
+        b = torch.randn(4, 5, device="lggpu")
+        return (torch.cat([a, b], dim=-1).cpu(), torch.cat([a.cpu(), b.cpu()], dim=-1))
+    case("cat dim=-1", f_dim_last, 0.0)
+
+    def f_int8():
+        a = torch.randint(-128, 127, (32, 16), dtype=torch.int8, device="lggpu")
+        b = torch.randint(-128, 127, (8, 16), dtype=torch.int8, device="lggpu")
+        return (torch.cat([a, b], dim=0).cpu(), torch.cat([a.cpu(), b.cpu()], dim=0))
+    case("cat int8 dim=0", f_int8, 0.0)
+
+    def f_empty():
+        a = torch.randn(4, 8, device="lggpu")
+        e = torch.zeros(0, 8, device="lggpu")
+        return (torch.cat([a, e], dim=0).cpu(), torch.cat([a.cpu(), e.cpu()], dim=0))
+    case("cat with a 0-row input", f_empty, 0.0)
+
+
+# ---------------------------------------------------------------- attention shapes
+def attention_shapes():
+    def f_repeat_kv():
+        # HF's repeat_kv: expand then reshape, which forces a materialising copy
+        # through clone(Contiguous).  clone is unregistered ON PURPOSE (G7-perf.md
+        # 24.2), so this checks the composite path it relies on.
+        b, kv, t, d, groups = 1, 2, 64, 128, 6
+        x = torch.randn(b, kv, t, d)
+        xd = x.to("lggpu")
+        dev = xd[:, :, None, :, :].expand(b, kv, groups, t, d).reshape(b, kv * groups, t, d)
+        cpu = x[:, :, None, :, :].expand(b, kv, groups, t, d).reshape(b, kv * groups, t, d)
+        return dev.cpu(), cpu
+    case("repeat_kv expand+reshape (clone composite)", f_repeat_kv, 0.0)
+
+    def f_gqa_f16kv():
+        # The fp16 KV path runs its own converter; finite values exercise the
+        # exact bias arithmetic without touching the inf/NaN branches.
+        torch.manual_seed(11)
+        q = torch.randn(1, 2, 1, 16, device="lggpu")
+        k = torch.randn(1, 1, 8, 16, device="lggpu").half()
+        v = torch.randn(1, 1, 8, 16, device="lggpu").half()
+        dev = torch.ops.torch_lggpu.gqa_attention(q, k, v, 0.25)
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q.cpu(), k.cpu().float(), v.cpu().float(), scale=0.25)
+        return dev.cpu(), ref
+    case("gqa_attention fp16 k/v (finite)", f_gqa_f16kv, 1e-4)
+
+    def f_transpose_contig():
+        # attn_output.transpose(1, 2).contiguous() from eager_attention_forward.
+        x = torch.randn(1, 1, 12, 128, device="lggpu")
+        return (x.transpose(1, 2).contiguous().cpu(),
+                x.cpu().transpose(1, 2).contiguous())
+    case("transpose(1,2).contiguous()", f_transpose_contig, 0.0)
+
+    def f_matmul4d():
+        # torch.matmul on 4-D decomposes to bmm: [1,12,1,d] @ [1,12,d,t].
+        q = torch.randn(1, 12, 1, 128, device="lggpu")
+        k = torch.randn(1, 12, 64, 128, device="lggpu")
+        return (torch.matmul(q, k.transpose(2, 3)).cpu(),
+                torch.matmul(q.cpu(), k.cpu().transpose(2, 3)))
+    case("matmul 4-D (bmm path)", f_matmul4d, 1e-5)
+
+    def f_softmax():
+        s = torch.randn(1, 12, 1, 128, device="lggpu")
+        r = torch.nn.functional.softmax(s, dim=-1, dtype=torch.float32)
+        return r.cpu(), torch.nn.functional.softmax(s.cpu(), dim=-1, dtype=torch.float32)
+    case("softmax dim=-1 dtype=fp32", f_softmax, 1e-6)
+
+
+def reject_contracts():
+    # A silent accept here returns wrong gradients: the i4 decoder assumes the
+    # group's nibbles are byte-aligned inside the row (g_bytes = group_size / 2).
+    def f_dx_odd_group():
+        dy = torch.randn(2, 4, device="lggpu")
+        w = torch.randint(0, 256, (4, 4), dtype=torch.uint8, device="lggpu")
+        s = torch.rand(4, 8, device="lggpu")  # k = 8, group_size = 1
+        torch.ops.torch_lggpu.weight_int4pack_dx(dy, w, s, 1)
+
+    raises("weight_int4pack_dx rejects odd group_size", f_dx_odd_group)
+
+    # k is 2 * packed width, and group_size must be even, so an odd k can never
+    # reach the int4 packer; the op must say so instead of interpreting garbage.
+    def f_mm_odd_k():
+        x = torch.randn(4, 15, device="lggpu")
+        w = torch.randint(0, 256, (4, 8), dtype=torch.uint8, device="lggpu")
+        s = torch.rand(4, 15, device="lggpu")
+        torch.ops.torch_lggpu.weight_int4pack_mm(x, w, s, 1)
+
+    raises("weight_int4pack_mm rejects odd k (k=15)", f_mm_odd_k)
+
+
+def nan_contracts():
+    # fp16 inf/NaN must propagate: the converter's bias arithmetic turned them
+    # into finite values, which then got folded into the attention scores.
+    def f_inf_kv():
+        d = 8
+        q = torch.zeros(1, 1, 1, d, device="lggpu")
+        q[..., 0] = 1.0
+        k = torch.zeros(1, 1, 1, d, dtype=torch.float16, device="lggpu")
+        k[..., 0] = float("inf")
+        v = torch.zeros_like(k)
+        v[..., 0] = 1.0
+        out = torch.ops.torch_lggpu.gqa_attention(q, k, v, 1.0)
+        return bool(torch.isnan(out).all())
+
+    check("gqa_attention fp16 inf KV -> NaN", f_inf_kv)
+
+    def f_nan_kv():
+        d = 8
+        q = torch.zeros(1, 1, 1, d, device="lggpu")
+        q[..., 0] = 1.0
+        k = torch.zeros(1, 1, 1, d, dtype=torch.float16, device="lggpu")
+        k[..., 0] = float("nan")
+        v = torch.zeros_like(k)
+        v[..., 0] = 1.0
+        out = torch.ops.torch_lggpu.gqa_attention(q, k, v, 1.0)
+        return bool(torch.isnan(out).all())
+
+    check("gqa_attention fp16 NaN KV -> NaN", f_nan_kv)
+
+
+def main() -> None:
+    elementwise()
+    gemms()
+    int_ops()
+    gathers()
+    concats()
+    attention_shapes()
+    reject_contracts()
+    nan_contracts()
+    print("carrier=LG200  submit=KCD dispatch / cpu_fallback / host memcpy per case  "
+          "kernel=per-shape (see G7-perf.md)")
+    print(f"{'case':>52} {'tol':>7} {'rel':>10}  result")
+    bad = 0
+    for name, fn, tol, _note in CASES:
+        try:
+            dev, cpu = fn()
+        except Exception as e:                       # noqa: BLE001
+            print(f"{name:>52} {tol:7.0e} {'-':>10}  EXCEPTION {type(e).__name__}: {e}")
+            bad += 1
+            continue
+        if dev.shape != cpu.shape:
+            print(f"{name:>52} {tol:7.0e} {'-':>10}  SHAPE {tuple(dev.shape)} vs "
+                  f"{tuple(cpu.shape)}")
+            bad += 1
+            continue
+        rel = rel_of(dev, cpu)
+        ok = rel <= tol
+        bad += 0 if ok else 1
+        print(f"{name:>52} {tol:7.0e} {rel:10.2e}  {'PASS' if ok else 'FAIL'}")
+    for name, fn in RAISE_CASES:
+        try:
+            fn()
+        except RuntimeError as e:
+            first = str(e).splitlines()[0][:60]
+            print(f"{name:>52} {'-':>7} {'-':>10}  PASS (rejected: {first})")
+        except Exception as e:                       # noqa: BLE001
+            print(f"{name:>52} {'-':>7} {'-':>10}  FAIL wrong exception {type(e).__name__}")
+            bad += 1
+        else:
+            print(f"{name:>52} {'-':>7} {'-':>10}  FAIL accepted")
+            bad += 1
+    for name, fn in CHECKS:
+        try:
+            ok = bool(fn())
+        except Exception as e:                       # noqa: BLE001
+            print(f"{name:>52} {'-':>7} {'-':>10}  FAIL exception {type(e).__name__}")
+            bad += 1
+            continue
+        bad += 0 if ok else 1
+        print(f"{name:>52} {'-':>7} {'-':>10}  {'PASS' if ok else 'FAIL'}")
+    total = len(CASES) + len(RAISE_CASES) + len(CHECKS)
+    print(f"\n{total - bad}/{total} pass")
+    sys.exit(0 if bad == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()
