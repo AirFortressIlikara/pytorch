@@ -1153,6 +1153,11 @@ inline const BoCtx* BoOf(const at::Tensor& t) {
   return t.storage().data_ptr().cast_context<const BoCtx>(
       &LggpuAllocator::bo_deleter);
 }
+// Version counter of a tensor, for the caches that key on an address: it is the
+// only thing that changes when a weight is rewritten without moving.
+inline uint32_t LggpuTensorVersion(const at::Tensor& t) {
+  return t.unsafeGetTensorImpl()->version_counter().current_version();
+}
 struct LggpuGuardImpl final : c10::impl::DeviceGuardImplInterface {
   static constexpr c10::DeviceType static_type = c10::DeviceType::PrivateUse1;
 
@@ -1694,6 +1699,9 @@ bool EnvPresent(const char* name);
 const std::string& lggpu_kernel_dir();
 std::string lggpu_kernel_path(const char* filename);
 void InvalidateGemv7PacksForBo(const BoCtx* bo);
+// Tell the address-keyed weight caches that a weight may have been rewritten in
+// place; they drop their entries for this address when the version moved.
+void NoteWeightVersion(const void* p, uint32_t ver);
 void InvalidateConvI8CacheForRange(uintptr_t lo, uintptr_t hi);
 void ensure_registered();
 bool async_submit_mode();
