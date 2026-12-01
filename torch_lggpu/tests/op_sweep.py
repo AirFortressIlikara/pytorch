@@ -429,6 +429,34 @@ def fused_ops():
     case("sdpa is_causal S=4 T=8", f_causal_st(4, 8), 1e-5)
     case("sdpa is_causal S=8 T=4", f_causal_st(8, 4), 1e-5)
 
+    def f_int8_dx():
+        # dx = dy @ (w * scale[:, None]); the weight stays int8 and the scale is
+        # per output column of the forward, i.e. per row of w here.
+        dy = torch.randn(3, 16)
+        w = torch.randint(-127, 127, (16, 64), dtype=torch.int8)
+        s = torch.rand(16) + 0.1
+        dev = torch.ops.torch_lggpu.weight_int8pack_dx(
+            dy.to("lggpu"), w.to("lggpu"), s.to("lggpu")
+        ).cpu()
+        return dev, dy @ (w.float() * s[:, None])
+    case("torch_lggpu.weight_int8pack_dx", f_int8_dx, 1e-5)
+
+    def f_gqa_f16kv():
+        # The fused op has an fp16 K/V arm (decode stores the cache in fp16);
+        # nothing in this file exercised it, so a decode shape is compared
+        # against the same math in fp32.
+        torch.manual_seed(5)
+        q = torch.randn(1, 12, 1, 128)
+        k = torch.randn(1, 2, 38, 128).half()
+        v = torch.randn(1, 2, 38, 128).half()
+        dev = torch.ops.torch_lggpu.gqa_attention(
+            q.to("lggpu"), k.to("lggpu"), v.to("lggpu"), None, None, None, False
+        ).cpu()
+        kf = k.float().repeat_interleave(6, dim=1)
+        vf = v.float().repeat_interleave(6, dim=1)
+        return dev, torch.nn.functional.scaled_dot_product_attention(q, kf, vf)
+    case("torch_lggpu.gqa_attention fp16 kv", f_gqa_f16kv, 1e-4)
+
     def moe_inplace_vs_fresh():
         """A rewritten expert must not be served from the pack cache.
 
