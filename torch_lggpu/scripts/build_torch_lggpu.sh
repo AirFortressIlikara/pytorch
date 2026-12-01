@@ -195,6 +195,14 @@ if [ -n "${KERNEL_DIR:-}" ] && [ -d "$KERNEL_DIR" ]; then
           ;;
         mm_i8.lgb|mm_w8_f32.lgb|gemm32_*.lgb|fgemm32_*.lgb|gemv_f32_b_*.lgb)
           ;;
+        # v2/v4/v5/v8 are superseded row-cooperative shapes: no code path builds
+        # their names (the launchers select v6/v7/v9/v10/v12 and v13), and none of
+        # them loads in any configuration measured so far -- the gemv_force matrix
+        # over k=1024..11008 plus the whole gate (op_sweep, decode, mm) only ever
+        # pull v6/v7/v9/v10/v12/v13.  Listed before the v* glob because case takes
+        # the first match.
+        gemv_i8_f32_v2_*.lgb|gemv_i8_f32_v4_*.lgb|gemv_i8_f32_v5_*.lgb|gemv_i8_f32_v8_*.lgb)
+          skipped=$((skipped + 1)); continue ;;
         gemv_i8_f32_v*.lgb|gemv_i4_f32_v*.lgb|ew_add_f32.lgb)
           ;;
         *)
