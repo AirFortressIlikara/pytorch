@@ -330,6 +330,131 @@ def attention_shapes():
     case("softmax dim=-1 dtype=fp32", f_softmax, 1e-6)
 
 
+# ------------------------------------------------------------------- fused ops
+def fused_ops():
+    """The torch_lggpu.* custom ops a model calls directly.
+
+    Their names collide with aten ops, so a coverage grep for "rms_norm" in this
+    file looked satisfied while the fused entry points were never called.  Each
+    case here calls torch.ops.torch_lggpu.<op> and compares against a CPU
+    reference built from the same inputs in fp64 where the reduction order
+    matters.
+    """
+
+    def f_rms():
+        x = torch.randn(4, 256)
+        w = torch.randn(256)
+        eps = 1e-6
+        dev = torch.ops.torch_lggpu.rms_norm(x.to("lggpu"), w.to("lggpu"), eps).cpu()
+        xd = x.double()
+        ref = (xd / torch.sqrt((xd * xd).mean(-1, keepdim=True) + eps) * w.double()).float()
+        return dev, ref
+    case("torch_lggpu.rms_norm", f_rms, 1e-5)
+
+    def f_ln():
+        x = torch.randn(4, 256)
+        w = torch.randn(256)
+        b = torch.randn(256)
+        eps = 1e-5
+        dev = torch.ops.torch_lggpu.layer_norm(
+            x.to("lggpu"), w.to("lggpu"), b.to("lggpu"), eps
+        ).cpu()
+        return dev, torch.nn.functional.layer_norm(x, (256,), w, b, eps)
+    case("torch_lggpu.layer_norm", f_ln, 1e-5)
+
+    def f_gelu_exact():
+        x = torch.randn(1000)
+        dev = torch.ops.torch_lggpu.gelu(x.to("lggpu"), False).cpu()
+        return dev, torch.nn.functional.gelu(x)
+    case("torch_lggpu.gelu exact", f_gelu_exact, 1e-6)
+
+    def f_gelu_tanh():
+        x = torch.randn(1024)
+        dev = torch.ops.torch_lggpu.gelu(x.to("lggpu"), True).cpu()
+        return dev, torch.nn.functional.gelu(x, approximate="tanh")
+    case("torch_lggpu.gelu tanh", f_gelu_tanh, 1e-6)
+
+    def f_swiglu():
+        g = torch.randn(8, 512)
+        u = torch.randn(8, 512)
+        dev = torch.ops.torch_lggpu.swiglu(g.to("lggpu"), u.to("lggpu")).cpu()
+        return dev, torch.nn.functional.silu(g) * u
+    case("torch_lggpu.swiglu", f_swiglu, 1e-6)
+
+    def f_rope():
+        d = 64
+        q = torch.randn(6, d)
+        cos = torch.randn(6, d)
+        sin = torch.randn(6, d)
+        dev = torch.ops.torch_lggpu.rope(
+            q.to("lggpu"), cos.to("lggpu"), sin.to("lggpu")
+        ).cpu()
+        rot = torch.cat([-q[..., d // 2:], q[..., : d // 2]], dim=-1)
+        return dev, q * cos + rot * sin
+    case("torch_lggpu.rope", f_rope, 1e-6)
+
+    def f_conv_i8():
+        x = torch.randn(1, 4, 8, 8)
+        w_i8 = torch.randint(-127, 127, (6, 4, 3, 3), dtype=torch.int8)
+        s = torch.rand(6) + 0.1
+        bias = torch.randn(6)
+        dev = torch.ops.torch_lggpu.conv2d_int8pack(
+            x.to("lggpu"),
+            w_i8.to("lggpu"),
+            s.to("lggpu"),
+            bias.to("lggpu"),
+            1, 1, 1, 1,
+        ).cpu()
+        wf = w_i8.float() * s[:, None, None, None]
+        return dev, torch.nn.functional.conv2d(x, wf, bias, 1, 1)
+    case("torch_lggpu.conv2d_int8pack", f_conv_i8, 1e-5)
+
+    def moe_inplace_vs_fresh():
+        """A rewritten expert must not be served from the pack cache.
+
+        No reference implementation is needed: the same bytes go in twice, once
+        through an in-place copy_ (same address) and once behind a fresh tensor
+        (cold cache).  This is the probe that caught the stale q4 pack; with the
+        device arm off (the default here) it still exercises the op and the
+        shape contract.
+        """
+        torch.manual_seed(11)
+        E, D, inter = 2, 256, 256
+        in_out = 2 * inter
+        in_w = [torch.randint(0, 255, (in_out, D // 2), dtype=torch.uint8) for _ in range(E)]
+        in_s = [torch.randn(in_out, D // 128) for _ in range(E)]
+        out_w = [torch.randint(0, 255, (D, inter // 2), dtype=torch.uint8) for _ in range(E)]
+        out_s = [torch.randn(D, inter // 128) for _ in range(E)]
+        x = torch.randn(1, D).to("lggpu")
+        logits = torch.tensor([[1.0, 0.0]]).to("lggpu")
+        dev_in = [t.to("lggpu") for t in in_w]
+        dev_s = [t.to("lggpu") for t in in_s]
+        dev_out = [t.to("lggpu") for t in out_w]
+        dev_sout = [t.to("lggpu") for t in out_s]
+
+        def call(win, sin, wout, sout):
+            return torch.ops.torch_lggpu.moe_w4_decode(
+                x, logits, win, sin, wout, sout, 1, 128, True, True
+            ).cpu()
+
+        call(dev_in, dev_s, dev_out, dev_sout)
+        new_in = torch.randint(0, 255, (in_out, D // 2), dtype=torch.uint8)
+        new_out = torch.randint(0, 255, (D, inter // 2), dtype=torch.uint8)
+        ptr = dev_in[0].data_ptr()
+        dev_in[0].copy_(new_in.to("lggpu"))
+        dev_out[0].copy_(new_out.to("lggpu"))
+        assert dev_in[0].data_ptr() == ptr
+        cached = call(dev_in, dev_s, dev_out, dev_sout)
+        fresh = call(
+            [new_in.to("lggpu")] + dev_in[1:],
+            dev_s,
+            [new_out.to("lggpu")] + dev_out[1:],
+            dev_sout,
+        )
+        return bool(torch.equal(cached, fresh))
+    check("torch_lggpu.moe_w4_decode in-place refresh", moe_inplace_vs_fresh)
+
+
 def reject_contracts():
     # A silent accept here returns wrong gradients: the i4 decoder assumes the
     # group's nibbles are byte-aligned inside the row (g_bytes = group_size / 2).
@@ -389,6 +514,7 @@ def main() -> None:
     gathers()
     concats()
     attention_shapes()
+    fused_ops()
     reject_contracts()
     nan_contracts()
     print("carrier=LG200  submit=KCD dispatch / cpu_fallback / host memcpy per case  "
