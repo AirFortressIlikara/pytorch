@@ -664,7 +664,9 @@ bool LaunchFGemm32(
   // The provider's tier image takes A/B with the driver's global-base patch;
   // the groupid image this workspace compiles loads them from its argument
   // record, so patching it would corrupt instructions.
-  if (!gid_mode && !Cfg().no_patch) {
+  // ABI 6 images read A/B from their argument record; dwords 2/4/6/8 are an
+  // opcode immediate and a whole instruction there (see lggpu_mm.cpp's guard).
+  if (!gid_mode && !Cfg().no_patch && img.version < 6) {
     uint32_t* code = static_cast<uint32_t*>(img.code_bo->cpu);
     code[2] = static_cast<uint32_t>(g_f32.a->va);
     code[4] = static_cast<uint32_t>(g_f32.a->va >> 32);

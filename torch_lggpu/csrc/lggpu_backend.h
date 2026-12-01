@@ -886,8 +886,8 @@ struct KcdPool {
       // smaller pack cap able to give RAM back.  Default: no budget
       // (unchanged).
       while (g_free_bytes > FreeListBudget() && g_free.size() > 1) {
-        BoCtx* victim = g_free.back();
-        g_free.pop_back();
+        BoCtx* victim = g_free.front(); /* oldest first: back() kept the newest */
+        g_free.erase(g_free.begin());
         g_free_bytes -= victim->size;
         lggpu_kcd_bo vbo{};
         vbo.alloc_handle = victim->handle;
@@ -895,6 +895,10 @@ struct KcdPool {
         vbo.size = victim->size;
         vbo.cpu = victim->cpu;
         lggpu_kcd_free_unmap(dev, &vbo);
+        // Same as the path below: the windows are reusable even though the
+        // memory is gone, and dropping them here walked next_va out of range.
+        if (va_free.size() < 256)
+          va_free.emplace_back(victim->va, victim->size);
         delete victim;
       }
       return;
@@ -1015,14 +1019,18 @@ struct VramWeightPool {
     const bool trace = Cfg().vram_trace || Cfg().bo_trace;
 
     // Try kChunk first; if the remaining BIOS VRAM is smaller than kChunk but
-    // still fits this weight, try halving down to 64 MiB.
+    // still fits this weight, try halving down to 64 MiB.  The floor is capped
+    // by kChunk: with LGGPU_TORCH_VRAM_CHUNK_MB=16/32 every candidate was below
+    // 64 MiB, so nothing was ever attempted, last_rc kept its -ENOMEM seed and
+    // the pool marked itself exhausted on the first allocation.
+    const size_t floor_chunk = kChunk < (64ull << 20) ? kChunk : (64ull << 20);
     size_t try_sizes[3] = {kChunk, kChunk / 2, kChunk / 4};
     int last_rc = -ENOMEM;
     while (next_va + kVaStep <= kVaEnd) {
       const uint64_t va = next_va;
       next_va += kVaStep;
       for (size_t want_chunk : try_sizes) {
-        if (want_chunk < size || want_chunk < (64ull << 20))
+        if (want_chunk < size || want_chunk < floor_chunk)
           continue;
         lggpu_kcd_bo bo{};
         last_rc = lggpu_kcd_alloc_vram(dev, &bo, va, want_chunk);
@@ -1087,6 +1095,19 @@ struct VramWeightPool {
   }
 };
 extern VramWeightPool g_vram_pool;
+// Wait for everything the host may not have seen yet: deferred elementwise
+// bitmaps, then the dispatch armed on the current slot.  Exported to Python as
+// torch.ops.torch_lggpu.synchronize and called by the device guard below.
+// Defined in lggpu_core.cpp.  Declared ahead of the allocator because the BO
+// deleter has to drain before a freed BO can be handed to the next allocation.
+void lggpu_torch_synchronize();
+// Gate for host-side UMA access (reading or writing a BO's CPU mapping, or
+// wrapping it as a CPU tensor): waits only when async or deferred mode can have
+// left a dispatch in flight, so default runs pay one cached bool.
+inline void LggpuSyncBeforeHostRead() {
+  if (Cfg().defer || Cfg().async || lggpu_kcd_async_mode())
+    lggpu_torch_synchronize();
+}
 struct LggpuAllocator final : c10::Allocator {
   c10::DataPtr allocate(size_t n) override {
     const c10::Device dev_pe(c10::DeviceType::PrivateUse1, 0);
@@ -1100,14 +1121,12 @@ struct LggpuAllocator final : c10::Allocator {
       }
       std::memset(p, 0, n);
     }
-    // The context MUST stay null: every device path tests
-    // `get_context() != nullptr` to decide "this tensor is BO-backed", and a
-    // raw pointer here is not a BoCtx -- reading `->cpu` off it returned
-    // whatever the buffer happened to hold.
-    return {p, nullptr, &LggpuAllocator::deleter, dev_pe};
-  }
-  c10::DeleterFnPtr raw_deleter() const override {
-    return &deleter;
+    // The context is the allocation itself: c10's UniqueVoidPtr only calls a
+    // deleter when the context is non-null, so the null context this used to
+    // return leaked every fallback allocation (LGGPU_TORCH_BO=0, or a KCD BO
+    // that ran out).  The context is no longer how a BO is recognised --
+    // BoOf() matches on the deleter.
+    return {p, p, &LggpuAllocator::deleter, dev_pe};
   }
   void copy_data(void* dest, const void* src, size_t count) const override {
     std::memcpy(dest, src, count);
@@ -1117,11 +1136,23 @@ struct LggpuAllocator final : c10::Allocator {
   }
   static void bo_deleter(void* ctx) {
     BoCtx* bo = static_cast<BoCtx*>(ctx);
+    // Under async/deferred mode a dispatch that writes this BO may still be
+    // queued; returning it to the pool would let the next allocation claim the
+    // same VA while the old kernel is still running (the MoE pack UAF).  Drain
+    // before the BO becomes reusable.
+    LggpuSyncBeforeHostRead();
     InvalidateGemv7PacksForBo(bo);
     g_pool.free_ctx(bo);
   }
 };
 extern LggpuAllocator g_allocator;
+// The one correct way to ask "is this tensor BO-backed": the context alone does
+// not answer it (a raw fallback allocation carries its own pointer there so the
+// deleter can run), the deleter does.
+inline const BoCtx* BoOf(const at::Tensor& t) {
+  return t.storage().data_ptr().cast_context<const BoCtx>(
+      &LggpuAllocator::bo_deleter);
+}
 struct LggpuGuardImpl final : c10::impl::DeviceGuardImplInterface {
   static constexpr c10::DeviceType static_type = c10::DeviceType::PrivateUse1;
 
@@ -1162,10 +1193,40 @@ struct LggpuGuardImpl final : c10::impl::DeviceGuardImplInterface {
   c10::DeviceCapability getDeviceCapability(c10::Device) const override {
     return c10::DeviceCapability();
   }
-  void synchronizeStream(const c10::Stream&) const override {}
+  void synchronizeStream(const c10::Stream&) const override {
+    lggpu_torch_synchronize();
+  }
 };
 struct LggpuHooksInterface final : public ::at::PrivateUse1HooksInterface {
   void init() const override {}
+  // Without this the base default calls FAIL_PRIVATEUSE1HOOKS_FUNC, so every
+  // resize_ that has to grow a storage threw "not implemented".  Same contract
+  // as resize_bytes_cpu (aten/src/ATen/native/Resize.cpp:93): refuse a
+  // non-resizable storage, preserve the smaller of old/new, and take the new
+  // size into the storage.  resize_bytes_nocuda does NOT do the set_nbytes for
+  // PrivateUse1 -- the CPU branch does it inside resize_bytes_cpu -- so a hook
+  // that only swaps the DataPtr leaves storage.nbytes() at the old value and
+  // every later "is this storage big enough" check reads it as too small.
+  void resizePrivateUse1Bytes(
+      const c10::Storage& storage,
+      size_t newsize) const override {
+    TORCH_CHECK(
+        storage.resizable(), "Trying to resize storage that is not resizable");
+    c10::DataPtr dptr = g_allocator.allocate(newsize);
+    TORCH_CHECK(
+        dptr.get() != nullptr || newsize == 0,
+        "lggpu: could not grow a private-use1 storage to ",
+        newsize,
+        " bytes");
+    if (newsize > 0 && storage.data() != nullptr) {
+      // The old contents sit in a host mapping a dispatch may still be writing;
+      // read it only after the queue is drained.
+      LggpuSyncBeforeHostRead();
+      std::memcpy(dptr.get(), storage.data(), std::min(newsize, storage.nbytes()));
+    }
+    storage.set_data_ptr_noswap(std::move(dptr));
+    storage.set_nbytes(newsize);
+  }
   bool hasPrimaryContext(::c10::DeviceIndex) const override {
     return true;
   }
@@ -1983,7 +2044,7 @@ void pack_in_place_tensor(const ::at::Tensor& w);
     const ::at::Tensor& q_in,
     const ::at::Tensor& k_in,
     const ::at::Tensor& v_in,
-    double scale,
+    std::optional<double> scale,
     const std::optional<::at::Tensor>& attn_mask,
     const std::optional<::at::Tensor>& bool_mask,
     bool is_causal);

@@ -18,8 +18,10 @@ namespace at::lggpu {
       (index.scalar_type() == ::at::kLong ||
        index.scalar_type() == ::at::kInt) &&
       self.dim() == source.dim()) {
-    const ::at::Tensor src_c =
-        source.is_contiguous() ? source : source.contiguous();
+    const ::at::Tensor src_c = source.is_alias_of(self)
+        ? source.clone()
+        : (source.is_contiguous() ? source : source.contiguous());
+    at::native::lggpu::LggpuSyncBeforeHostRead();
     const ::at::Tensor idx_c =
         index.is_contiguous() ? index : index.contiguous();
     const int64_t n_idx = idx_c.numel();
@@ -83,8 +85,10 @@ namespace at::lggpu {
        index.scalar_type() == ::at::kInt)) {
     const ::at::Tensor idx_c =
         index.is_contiguous() ? index : index.contiguous();
-    const ::at::Tensor src_c =
-        source.is_contiguous() ? source : source.contiguous();
+    const ::at::Tensor src_c = source.is_alias_of(self)
+        ? source.clone()
+        : (source.is_contiguous() ? source : source.contiguous());
+    at::native::lggpu::LggpuSyncBeforeHostRead();
     const int64_t n_idx = idx_c.numel();
     bool shape_ok = (src_c.dim() == self.dim() && src_c.size(dim) == n_idx);
     int64_t outer = 1, inner = 1;
@@ -150,6 +154,7 @@ namespace at::lggpu {
   if (self.is_privateuseone() && self.scalar_type() == ::at::kFloat) {
     const ::at::Tensor x = self.is_contiguous() ? self : self.contiguous();
     ::at::Tensor out = ::at::empty_like(x);
+    at::native::lggpu::LggpuSyncBeforeHostRead();
     lggpu_uma_silu_f32(x.data_ptr<float>(), out.data_ptr<float>(), x.numel());
     return out;
   }
@@ -162,6 +167,7 @@ namespace at::lggpu {
       self.scalar_type() == ::at::kFloat && out.scalar_type() == ::at::kFloat &&
       out.is_contiguous()) {
     const ::at::Tensor x = self.is_contiguous() ? self : self.contiguous();
+    at::native::lggpu::LggpuSyncBeforeHostRead();
     lggpu_uma_silu_f32(x.data_ptr<float>(), out.data_ptr<float>(), x.numel());
     return out;
   }
@@ -176,6 +182,7 @@ namespace at::lggpu {
     const ::at::Tensor x = self.is_contiguous() ? self : self.contiguous();
     ::at::Tensor out = ::at::empty_like(x);
     const int tanh_approx = (approximate == "tanh") ? 1 : 0;
+    at::native::lggpu::LggpuSyncBeforeHostRead();
     lggpu_uma_gelu_f32(
         x.data_ptr<float>(), out.data_ptr<float>(), x.numel(), tanh_approx);
     return out;
@@ -193,6 +200,7 @@ namespace at::lggpu {
       out.is_contiguous()) {
     const ::at::Tensor x = self.is_contiguous() ? self : self.contiguous();
     const int tanh_approx = (approximate == "tanh") ? 1 : 0;
+    at::native::lggpu::LggpuSyncBeforeHostRead();
     lggpu_uma_gelu_f32(
         x.data_ptr<float>(), out.data_ptr<float>(), x.numel(), tanh_approx);
     return out;
@@ -265,6 +273,7 @@ std::tuple<::at::Tensor, ::at::Tensor, ::at::Tensor> native_layer_norm_tensor(
           false,
           std::nullopt);
       const int64_t rows = x.numel() / d;
+      at::native::lggpu::LggpuSyncBeforeHostRead();
       lggpu_uma_native_layer_norm_f32(
           x.data_ptr<float>(),
           wp,
@@ -343,6 +352,7 @@ std::tuple<::at::Tensor, ::at::Tensor, ::at::Tensor> native_group_norm_tensor(
           x.device(),
           false,
           std::nullopt);
+      at::native::lggpu::LggpuSyncBeforeHostRead();
       lggpu_uma_native_group_norm_f32(
           x.data_ptr<float>(),
           wp,
@@ -394,6 +404,7 @@ std::tuple<::at::Tensor, ::at::Tensor, ::at::Tensor> native_group_norm_tensor(
       out.is_contiguous() && exact_scale_ok && N > 0 && C > 0 && IH > 0 &&
       IW > 0 && OH > 0 && OW > 0) {
     const ::at::Tensor x = self.is_contiguous() ? self : self.contiguous();
+    at::native::lggpu::LggpuSyncBeforeHostRead();
     lggpu_uma_upsample_nearest2d_f32(
         x.data_ptr<float>(), out.data_ptr<float>(), N, C, IH, IW, OH, OW);
     return out;
@@ -546,7 +557,7 @@ TORCH_LIBRARY(torch_lggpu, m) {
   m.def("swiglu(Tensor gate, Tensor up) -> Tensor");
   m.def("rope(Tensor q, Tensor cos, Tensor sin) -> Tensor");
   m.def(
-      "gqa_attention(Tensor q, Tensor k, Tensor v, float scale, Tensor? attn_mask=None, Tensor? bool_mask=None, bool is_causal=False) -> Tensor");
+      "gqa_attention(Tensor q, Tensor k, Tensor v, float? scale=None, Tensor? attn_mask=None, Tensor? bool_mask=None, bool is_causal=False) -> Tensor");
   m.def(
       "moe_topk_softmax(Tensor logits, int top_k, bool softmax_before_topk=False, bool norm_topk_prob=True) -> (Tensor, Tensor)");
   m.def(
@@ -555,6 +566,11 @@ TORCH_LIBRARY(torch_lggpu, m) {
       "weight_int4pack_dx(Tensor grad_out, Tensor w_packed, Tensor scales, int group_size=128) -> Tensor");
   m.def(
       "weight_int8pack_dx(Tensor grad_out, Tensor w_i8, Tensor scale) -> Tensor");
+  // No tensor arguments, so this is a catch-all kernel rather than a
+  // dispatch-key one.  torch.lggpu.synchronize() and the device guard's
+  // synchronizeStream both land here; it is a no-op unless async or deferred
+  // mode left work in flight.
+  m.def("synchronize() -> ()", []() { at::native::lggpu::lggpu_torch_synchronize(); });
 }
 TORCH_LIBRARY_IMPL(torch_lggpu, PrivateUse1, m) {
   m.impl("pack_in_place_", at::native::lggpu::pack_in_place_tensor);
@@ -616,7 +632,7 @@ TORCH_LIBRARY_IMPL(torch_lggpu, Meta, m) {
       [](const ::at::Tensor& q,
          const ::at::Tensor&,
          const ::at::Tensor&,
-         double,
+         std::optional<double>,
          const std::optional<::at::Tensor>&,
          const std::optional<::at::Tensor>&,
          bool) { return ::at::empty_like(q); });

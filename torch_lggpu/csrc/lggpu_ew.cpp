@@ -89,6 +89,9 @@ at::Tensor _copy_from(
     bool non_blocking) {
   TORCH_CHECK(self.defined(), "lggpu: source tensor is not defined");
   TORCH_CHECK(dst.defined(), "lggpu: destination tensor is not defined");
+  // UMA: the copy reads and writes host mappings, so an in-flight dispatch
+  // would race it.
+  LggpuSyncBeforeHostRead();
   if (self.device() == dst.device()) {
     at::Tensor dst_cpu = at::from_blob(
         dst.data_ptr(),
@@ -136,6 +139,9 @@ at::Tensor _copy_from_and_resize(
 // deleter holds the source tensor alive, so the alias cannot outlive the BO it
 // points into.
 at::Tensor cpu_alias(const at::Tensor& t) {
+  // The alias is a host read of device memory, so an in-flight dispatch must be
+  // waited out or the CPU kernel sees half-written values.
+  LggpuSyncBeforeHostRead();
   // LGGPU_TORCH_NO_ALIAS=1 forces the copying form, which is what the A/B
   // needs: an alias makes the CPU kernel read straight out of the BO's GTT
   // mapping, and that mapping is NOT cached like a malloc'd buffer.  At 1 MiB
@@ -145,8 +151,7 @@ at::Tensor cpu_alias(const at::Tensor& t) {
     return t.to(at::kCPU);
   if (!t.defined() || !t.is_privateuseone() || !t.is_contiguous())
     return t.to(at::kCPU);
-  const BoCtx* c =
-      static_cast<const BoCtx*>(t.storage().data_ptr().get_context());
+  const BoCtx* c = BoOf(t);
   if (c == nullptr || c->cpu == nullptr)
     return t.to(at::kCPU);
   auto* base =
@@ -159,6 +164,7 @@ at::Tensor cpu_alias(const at::Tensor& t) {
 }
 
 at::Scalar _local_scalar_dense(const at::Tensor& self) {
+  LggpuSyncBeforeHostRead();
   return at::cpu::_local_scalar_dense(self);
 }
 
@@ -721,12 +727,9 @@ at::Tensor ew_binary(int op, const at::Tensor& self, const at::Tensor& other) {
     // not by a unit test; `decode_step_bench.py` now covers it.
     at::Tensor out = at::empty_like(self);
     const auto p1 = std::chrono::steady_clock::now();
-    const BoCtx* a =
-        static_cast<const BoCtx*>(self.storage().data_ptr().get_context());
-    const BoCtx* b =
-        static_cast<const BoCtx*>(other.storage().data_ptr().get_context());
-    const BoCtx* o =
-        static_cast<const BoCtx*>(out.storage().data_ptr().get_context());
+    const BoCtx* a = BoOf(self);
+    const BoCtx* b = BoOf(other);
+    const BoCtx* o = BoOf(out);
     if (a != nullptr && b != nullptr && o != nullptr) {
       const uint64_t a_va =
           a->va + static_cast<uint64_t>(self.storage_offset()) * 4u;
@@ -751,12 +754,14 @@ at::Tensor ew_binary(int op, const at::Tensor& self, const at::Tensor& other) {
     }
   }
   // Host path: correct for every shape/dtype; the device path above is the
-  // optimisation, not the definition.
+  // optimisation, not the definition.  op 2 is relu, whose second operand is
+  // the same tensor -- copying it to the host as well was pure waste, and the
+  // old fallback evaluated relu as add(x, x) = 2*x.
   at::Tensor self_cpu = self.to(at::kCPU);
-  at::Tensor other_cpu = other.to(at::kCPU);
-  at::Tensor out = op == 1 ? at::mul(self_cpu, other_cpu)
-      : op == 3            ? at::sub(self_cpu, other_cpu)
-                           : at::add(self_cpu, other_cpu);
+  at::Tensor out = op == 2 ? at::relu(self_cpu)
+      : op == 1            ? at::mul(self_cpu, other.to(at::kCPU))
+      : op == 3            ? at::sub(self_cpu, other.to(at::kCPU))
+                           : at::add(self_cpu, other.to(at::kCPU));
   const auto dst_dev = self.is_privateuseone() ? self.device() : other.device();
   return out.to(dst_dev);
 }
@@ -773,6 +778,7 @@ at::Tensor add_tensor(
       other.scalar_type() == at::kFloat && self.is_contiguous() &&
       other.is_contiguous() && self.dim() >= 2 && other.dim() == 1 &&
       self.size(-1) == other.size(0) && self.numel() > 0) {
+    LggpuSyncBeforeHostRead();
     const int64_t n = other.size(0);
     const int64_t rows = self.numel() / n;
     at::Tensor out = at::empty_like(self);
@@ -898,9 +904,9 @@ at::Tensor cat_tensor(const at::ITensorListRef& tensors, int64_t dim) {
       sizes[static_cast<size_t>(dim)] = total;
   }
   if (ok) {
+    LggpuSyncBeforeHostRead();
     at::Tensor out = at::empty(sizes, first.options());
-    const BoCtx* o =
-        static_cast<const BoCtx*>(out.storage().data_ptr().get_context());
+    const BoCtx* o = BoOf(out);
     if (o != nullptr) {
       const int64_t es = first.element_size();
       int64_t inner = 1, outer = 1;
@@ -912,14 +918,13 @@ at::Tensor cat_tensor(const at::ITensorListRef& tensors, int64_t dim) {
       const size_t out_block = static_cast<size_t>(total) * inner * es;
       bool mapped = true;
       for (const at::Tensor& t : tensors) {
-        if (t.storage().data_ptr().get_context() == nullptr)
+        if (BoOf(t) == nullptr)
           mapped = false;
       }
       if (mapped && outer > 0 && inner > 0) {
         int64_t prefix = 0;
         for (const at::Tensor& t : tensors) {
-          const BoCtx* s =
-              static_cast<const BoCtx*>(t.storage().data_ptr().get_context());
+          const BoCtx* s = BoOf(t);
           const auto* src =
               static_cast<const uint8_t*>(s->cpu) + t.storage_offset() * es;
           const size_t in_block = static_cast<size_t>(t.size(dim)) * inner * es;
@@ -1114,13 +1119,10 @@ at::Tensor bmm_tensor(const at::Tensor& self, const at::Tensor& mat2) {
     const bool force = Cfg().gf32_force;
     if (waves > 0 && waves <= static_cast<int64_t>(kGF32MaxClaim) &&
         (force || dev_ms < 0.85 * fb_ms)) {
-      const BoCtx* w =
-          static_cast<const BoCtx*>(mat2.storage().data_ptr().get_context());
-      const BoCtx* x =
-          static_cast<const BoCtx*>(self.storage().data_ptr().get_context());
+      const BoCtx* w = BoOf(mat2);
+      const BoCtx* x = BoOf(self);
       at::Tensor out = at::empty({nb, 1, ncol}, self.options());
-      const BoCtx* o =
-          static_cast<const BoCtx*>(out.storage().data_ptr().get_context());
+      const BoCtx* o = BoOf(out);
       // KMAX 8192 image: the loop bound is a LITERAL and the kernel exits at
       // `klen` with a break, so one image serves every reduction length up to
       // 8192 (the runtime-bound form compiles but misbehaves -- see the kernel
@@ -1194,15 +1196,13 @@ at::Tensor index_select_tensor(
       index.is_contiguous() && index.scalar_type() == at::kLong &&
       index.dim() == 1 && self.size(0) > 0 && self.size(1) > 0;
   if (ok) {
+    LggpuSyncBeforeHostRead();
     const int64_t rows = self.size(0), cols = self.size(1), n = index.numel();
     const int64_t es = self.element_size();
-    const BoCtx* s =
-        static_cast<const BoCtx*>(self.storage().data_ptr().get_context());
-    const BoCtx* ix =
-        static_cast<const BoCtx*>(index.storage().data_ptr().get_context());
+    const BoCtx* s = BoOf(self);
+    const BoCtx* ix = BoOf(index);
     at::Tensor out = at::empty({n, cols}, self.options());
-    const BoCtx* o =
-        static_cast<const BoCtx*>(out.storage().data_ptr().get_context());
+    const BoCtx* o = BoOf(out);
     if (s != nullptr && ix != nullptr && o != nullptr) {
       const uint8_t* src =
           static_cast<const uint8_t*>(s->cpu) + self.storage_offset() * es;

@@ -58,7 +58,7 @@ __kernel void ew_op_f32(__global const float* a,
 #elif OP == 1
     out[k] = a[k] * b[k];
 #elif OP == 2
-    out[k] = a[k] > 0.0f ? a[k] : 0.0f;
+    out[k] = !(a[k] <= 0.0f) ? a[k] : 0.0f; /* NaN must propagate */
 #else
     out[k] = a[k] - b[k];
 #endif

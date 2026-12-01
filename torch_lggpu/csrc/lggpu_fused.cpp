@@ -30,8 +30,17 @@ std::string probe_kernel(const std::string& path, int64_t items, int64_t lds) {
   BoCtx* b = g_pool.alloc(64 << 10);
   BoCtx* c = g_pool.alloc(64 << 10);
   BoCtx* d = g_pool.alloc(64 << 10);
-  if (!a || !b || !c || !d)
+  // Every one of the five is a real BO; the probe used to hand them to the
+  // pool's free list zero times and leak them per call.
+  auto release = [&]() {
+    for (BoCtx* p : {code, a, b, c, d})
+      if (p != nullptr)
+        g_pool.free_ctx(p);
+  };
+  if (!a || !b || !c || !d) {
+    release();
     return "no data BO (VM?)";
+  }
 
   std::vector<uint8_t> kernarg(ksz + 16, 0);
   uint64_t ptrs[4] = {a->va, b->va, c->va, d->va};
@@ -39,8 +48,10 @@ std::string probe_kernel(const std::string& path, int64_t items, int64_t lds) {
   for (uint32_t i = 0; i < args; ++i) {
     const uint32_t kind = w[14 + 4 * i + 0], size = w[14 + 4 * i + 1],
                    off = w[14 + 4 * i + 2];
-    if (off + size > kernarg.size())
+    if (off + size > kernarg.size()) {
+      release();
       return "arg record past kernarg";
+    }
     if (kind == 1) {
       const uint64_t v = ptrs[next_ptr % 4];
       ++next_ptr;
@@ -50,7 +61,9 @@ std::string probe_kernel(const std::string& path, int64_t items, int64_t lds) {
       std::memcpy(kernarg.data() + off, &v, size);
     }
   }
-  if (w[1] >= 5) {
+  // ksz - 100 underflowed for a short argument record and wrote the geometry
+  // block past the end of the vector.
+  if (w[1] >= 5 && ksz >= 100) {
     const uint32_t rec = ksz - 100;
     const uint32_t groups = static_cast<uint32_t>(items) / 32u;
     WriteGemm32Record(
@@ -66,6 +79,8 @@ std::string probe_kernel(const std::string& path, int64_t items, int64_t lds) {
   spec.kernarg_size = static_cast<uint32_t>(kernarg.size());
   spec.grid[0] = static_cast<uint32_t>(items);
   const int rc = lggpu_kcd_launch_run(&spec);
+  const unsigned long long code_va = static_cast<unsigned long long>(code->va);
+  release();
   char buf[256];
   std::snprintf(
       buf,
@@ -75,7 +90,7 @@ std::string probe_kernel(const std::string& path, int64_t items, int64_t lds) {
       ksz,
       args,
       w[1],
-      (unsigned long long)code->va);
+      code_va);
   return std::string(buf);
 }
 
@@ -114,8 +129,7 @@ void pack_in_place_tensor(const ::at::Tensor& w) {
   const uint64_t byte_off = static_cast<uint64_t>(w.storage_offset());
   if (g_inplace.count(w.data_ptr()) != 0)
     return; // already converted
-  void* ctx = w.storage().data_ptr().get_context();
-  BoCtx* bo = static_cast<BoCtx*>(ctx);
+  const BoCtx* bo = BoOf(w);
   TORCH_CHECK(bo != nullptr, "pack_in_place_: no BO context for this weight");
   const size_t bytes = static_cast<size_t>(n) * static_cast<size_t>(k);
   TORCH_CHECK(
@@ -173,6 +187,7 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
     const ::at::Tensor& x_in,
     const ::at::Tensor& w_in,
     double eps) {
+  LggpuSyncBeforeHostRead();
   TORCH_CHECK(
       x_in.scalar_type() == ::at::kFloat && w_in.scalar_type() == ::at::kFloat,
       "torch_lggpu.rms_norm: fp32 required");
@@ -183,6 +198,7 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
   const ::at::Tensor w = w_in.is_contiguous() ? w_in : w_in.contiguous();
   ::at::Tensor out = alloc_same_device(x);
   const int64_t d = x.size(-1);
+  TORCH_CHECK(d > 0, "torch_lggpu.rms_norm: last dim must be > 0");
   const int64_t rows = x.numel() / d;
   lggpu_uma_rms_norm_f32(
       x.data_ptr<float>(),
@@ -199,12 +215,14 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
     const std::optional<::at::Tensor>& w_in,
     const std::optional<::at::Tensor>& b_in,
     double eps) {
+  LggpuSyncBeforeHostRead();
   TORCH_CHECK(
       x_in.scalar_type() == ::at::kFloat,
       "torch_lggpu.layer_norm: fp32 required");
   TORCH_CHECK(x_in.dim() >= 1, "torch_lggpu.layer_norm: x must be >= 1-D");
   const ::at::Tensor x = x_in.is_contiguous() ? x_in : x_in.contiguous();
   const int64_t d = x.size(-1);
+  TORCH_CHECK(d > 0, "torch_lggpu.layer_norm: last dim must be > 0");
   const int64_t rows = x.numel() / d;
   ::at::Tensor w_c, b_c;
   const float* wp = nullptr;
@@ -230,6 +248,7 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
 }
 
 ::at::Tensor gelu_fused(const ::at::Tensor& x_in, bool approximate_tanh) {
+  LggpuSyncBeforeHostRead();
   TORCH_CHECK(
       x_in.scalar_type() == ::at::kFloat, "torch_lggpu.gelu: fp32 required");
   const ::at::Tensor x = x_in.is_contiguous() ? x_in : x_in.contiguous();
@@ -245,6 +264,7 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
 ::at::Tensor swiglu_fused(
     const ::at::Tensor& gate_in,
     const ::at::Tensor& up_in) {
+  LggpuSyncBeforeHostRead();
   TORCH_CHECK(
       gate_in.scalar_type() == ::at::kFloat &&
           up_in.scalar_type() == ::at::kFloat,
@@ -302,6 +322,7 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
     const ::at::Tensor& q_in,
     const ::at::Tensor& cos_in,
     const ::at::Tensor& sin_in) {
+  LggpuSyncBeforeHostRead();
   TORCH_CHECK(
       q_in.scalar_type() == ::at::kFloat &&
           cos_in.scalar_type() == ::at::kFloat &&
@@ -314,6 +335,7 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
   const ::at::Tensor c = cos_in.is_contiguous() ? cos_in : cos_in.contiguous();
   const ::at::Tensor s = sin_in.is_contiguous() ? sin_in : sin_in.contiguous();
   const int64_t d = q.size(-1);
+  TORCH_CHECK(d > 0, "torch_lggpu.rope: last dim must be > 0");
   TORCH_CHECK(
       c.size(-1) == d && s.size(-1) == d,
       "torch_lggpu.rope: cos/sin last dim must match q");
@@ -349,7 +371,7 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
     const ::at::Tensor& q_in,
     const ::at::Tensor& k_in,
     const ::at::Tensor& v_in,
-    double scale,
+    std::optional<double> scale,
     const std::optional<::at::Tensor>& attn_mask,
     const std::optional<::at::Tensor>& bool_mask,
     bool is_causal) {
@@ -374,9 +396,16 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
   TORCH_CHECK(
       Hkv > 0 && (Hq % Hkv) == 0,
       "torch_lggpu.gqa_attention: Hq must be a multiple of Hkv");
-  const float sc = (scale > 0.0)
-      ? static_cast<float>(scale)
+  /* An explicit scale=0.0 used to be read as "not given" and replaced by
+   * 1/sqrt(D); the optional distinguishes them the way aten does. */
+  const float sc = scale.has_value()
+      ? static_cast<float>(*scale)
       : static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
+  if (S == 0 || T == 0 || B == 0 || Hq == 0) {
+    /* No key to attend to.  The kernel returns early and would leave the output
+     * untouched; the reference path produces zeros (an empty matmul). */
+    return ::at::zeros(q_in.sizes(), q_in.options());
+  }
   auto check_mask_noop = [](const std::optional<::at::Tensor>& m) -> bool {
     if (!m.has_value() || !m->defined())
       return true;
@@ -678,6 +707,11 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
     bool is_causal,
     std::optional<double> scale,
     bool enable_gqa) {
+  /* Same rule as aten's validate_sdpa_input: the two ways of asking for masking
+   * are exclusive, and silently honouring one of them changes the numbers. */
+  TORCH_CHECK(
+      !(is_causal && attn_mask.has_value() && attn_mask->defined()),
+      "_scaled_dot_product_attention: Explicit attn_mask should not be set when is_causal=True");
   const bool kv_ok = (key.scalar_type() == ::at::kFloat &&
                       value.scalar_type() == ::at::kFloat) ||
       (key.scalar_type() == ::at::kHalf && value.scalar_type() == ::at::kHalf);
@@ -688,14 +722,13 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
       key.size(1) == value.size(1) && key.size(2) == value.size(2) &&
       key.size(1) > 0 && (query.size(1) % key.size(1)) == 0 &&
       (enable_gqa || query.size(1) == key.size(1))) {
-    const double sc = scale.has_value() ? *scale : 0.0;
     if (attn_mask.has_value() && attn_mask->defined() &&
         attn_mask->scalar_type() == ::at::kBool) {
       return gqa_attention_fused(
-          query, key, value, sc, std::nullopt, attn_mask, is_causal);
+          query, key, value, scale, std::nullopt, attn_mask, is_causal);
     }
     return gqa_attention_fused(
-        query, key, value, sc, attn_mask, std::nullopt, is_causal);
+        query, key, value, scale, attn_mask, std::nullopt, is_causal);
   }
   std::optional<::at::Tensor> mask_cpu = std::nullopt;
   if (attn_mask.has_value() && attn_mask->defined()) {
