@@ -92,7 +92,7 @@ not part of the stable surface; prefer the `LGGPU_*` name when both exist.
 | `LGGPU_KCD_PROFILE` | `csrc/kcd/lggpu_kcd_launch.c:977` | see source | `if (getenv("LGGPU_KCD_PROFILE")) {` |
 | `LGGPU_KCD_SPEC_DUMP` | `csrc/kcd/lggpu_kcd_launch.c:656` | see source | `if (getenv("LGGPU_KCD_SPEC_DUMP")) {` |
 | `LGGPU_KCD_SPIN_US` | `csrc/kcd/lggpu_kcd_launch.c:429` | see source | `const char *env_s = getenv("LGGPU_KCD_SPIN_US");` |
-| `LGGPU_KCD_WITNESS` | `csrc/kcd/lggpu_debug.h:53` | see source | `const char *value = getenv("LGGPU_KCD_WITNESS");` |
+| `LGGPU_KCD_WITNESS` | `csrc/kcd/lggpu_debug.h:53` | off (set `=1` to enable) | `const char *value = getenv("LGGPU_KCD_WITNESS");` |
 | `LGGPU_KCD_WITNESS_ALL` | `csrc/kcd/lggpu_kcd_launch.c:746` | see source | `if (getenv("LGGPU_KCD_WITNESS_ALL") || !karg_have || argument_hash != karg_last) {` |
 | `LGGPU_SM_PUBLISH` | `csrc/kcd/lggpu_kcd_launch.c:620` | see source | `if (getenv("LGGPU_SM_PUBLISH")) {` |
 

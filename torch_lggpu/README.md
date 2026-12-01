@@ -1,6 +1,6 @@
-# `torch_lggpu` — Cleanroom PyTorch 2.15 Backend for Loongson LG200 (2K3000)
+# `torch_lggpu` — Cleanroom PyTorch PrivateUse1 Backend for Loongson LG200 (2K3000)
 
-A cleanroom `PrivateUse1` PyTorch 2.15 backend targeting the Loongson LG200 GPU via our own KCD/1 compute dispatch (including an 8-slot async command ring), BIOS 2 GB VRAM weight pool, LLVM-compiled `.lgb` GEMV/MMA kernels, and 8-core LoongArch LSX/OpenMP UMA operators — zero vendor compute libraries (`liblacm`/`libpmr64`) linked.
+A cleanroom `PrivateUse1` backend (built against the upstream tree named by `version.txt`) targeting the Loongson LG200 GPU via our own KCD/1 compute dispatch (including an 8-slot async command ring), BIOS 2 GB VRAM weight pool, LLVM-compiled `.lgb` GEMV/MMA kernels, and 8-core LoongArch LSX/OpenMP UMA operators — zero vendor compute libraries (`liblacm`/`libpmr64`) linked.
 
 ## Features
 

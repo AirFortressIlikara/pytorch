@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build a standard PEP-427 wheel for torch_lggpu (LoongArch64 Python 3.14 + PyTorch 2.15 PrivateUse1).
+# Build a standard PEP-427 wheel for torch_lggpu (LoongArch64 Python 3.14 +
+# the PrivateUse1 backend; the PyTorch version comes from version.txt).
 # Bundles torch_lggpu (_C.so + Python modules + entry_points autoload) and verified LG200 .lgb kernels.
 set -eu
 EXT=$(cd "$(dirname "$0")/.." && pwd)
@@ -59,7 +60,7 @@ def add_bytes(zf, arcname, data: bytes):
     h = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
     records.append(f"{arcname},sha256={h},{len(data)}")
 
-def add_dir(zf, src_dir, arc_prefix, skip_dirs=()):
+def add_dir(zf, src_dir, arc_prefix, skip_dirs=(), skip_files=()):
     if not os.path.isdir(src_dir):
         return
     for root, dirs, files in os.walk(src_dir):
@@ -70,15 +71,25 @@ def add_dir(zf, src_dir, arc_prefix, skip_dirs=()):
         for fn in sorted(files):
             if fn.endswith((".pyc", ".pyo")):
                 continue
-            full = os.path.join(root, fn)
-            rel = os.path.relpath(full, src_dir)
-            with open(full, "rb") as f:
+            rel = os.path.relpath(os.path.join(root, fn), src_dir)
+            if rel in skip_files:
+                continue
+            with open(os.path.join(root, fn), "rb") as f:
                 add_bytes(zf, f"{arc_prefix}/{rel}", f.read())
 
 with zipfile.ZipFile(whl, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     # kdir may live inside mod_dir (our staging puts it there); skip it in the
     # module walk so the images are not added twice.
-    add_dir(zf, mod_dir, "torch_lggpu", skip_dirs=("kernels",))
+    # The two console-script modules exist in the package as editable-install
+    # shims; the real implementations are written below.  Skipping the shims
+    # here keeps one RECORD entry per path (a duplicate broke wheel validation).
+    add_dir(
+        zf,
+        mod_dir,
+        "torch_lggpu",
+        skip_dirs=("kernels",),
+        skip_files=("cli_server.py", "cli_chat.py"),
+    )
     add_dir(zf, kdir, "torch_lggpu/kernels")
     for src_fn, dst_fn in (
         ("examples/lggpu_openai_server.py", "torch_lggpu/cli_server.py"),
@@ -96,10 +107,13 @@ with zipfile.ZipFile(whl, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         f"Metadata-Version: 2.1\n"
         f"Name: torch-lggpu\n"
         f"Version: {ver}\n"
-        f"Summary: Cleanroom PyTorch 2.15 PrivateUse1 backend for Loongson LG200 (2K3000) GPU\n"
+        f"Summary: Cleanroom PyTorch PrivateUse1 backend for Loongson LG200 (2K3000) GPU\n"
         f"License: MIT\n"
         f"Requires-Python: >=3.11\n"
         f"Requires-Dist: torch\n"
+        # torch_lggpu.gguf imports numpy at module scope and __init__ imports
+        # gguf, so `import torch` (which autoloads this backend) needs it.
+        f"Requires-Dist: numpy\n"
     ).encode("utf-8")
     wheel_txt = (
         "Wheel-Version: 1.0\n"

@@ -1,6 +1,6 @@
-# PyTorch 2.15 for Loongson LG200 (2K3000) GPU (`lggpu` branch)
+# PyTorch for Loongson LG200 (2K3000) GPU (`lggpu` backend)
 
-This repository is forked from upstream `pytorch/pytorch` (`v2.15.0` @ `31a77fc`) with minimal LoongArch64 cross-build support and a cleanroom `PrivateUse1` backend ([`torch_lggpu/`](torch_lggpu/)) targeting the Loongson LG200 (2K3000) GPU.
+This repository is a fork of upstream `pytorch/pytorch` with minimal LoongArch64 cross-build support and a cleanroom `PrivateUse1` backend ([`torch_lggpu/`](torch_lggpu/)) targeting the Loongson LG200 (2K3000) GPU. The upstream baseline is whatever `version.txt` names (the same backend tree is carried on more than one upstream branch), so neither this file nor the packaging scripts pin a PyTorch version.
 
 ## Upstream Delta (Easy Rebase)
 

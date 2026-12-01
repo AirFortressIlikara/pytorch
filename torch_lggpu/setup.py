@@ -43,7 +43,11 @@ def _require_fresh_so():
             "  sh torch_lggpu/scripts/build_torch_lggpu.sh\n"
             "or build the release wheel with scripts/build_wheel.sh."
         )
-    sources = list((ROOT / "csrc").rglob("*.cpp")) + list((ROOT / "csrc").rglob("*.h"))
+    sources = (
+        list((ROOT / "csrc").rglob("*.cpp"))
+        + list((ROOT / "csrc").rglob("*.h"))
+        + list((ROOT / "csrc").rglob("*.c"))  # the KCD layer is C
+    )
     # The build script carries the compiler flags; a change there invalidates the
     # binary just as a source edit does (same lesson as the PCH staleness test).
     sources.append(ROOT / "scripts" / "build_torch_lggpu.sh")
@@ -72,9 +76,12 @@ class BinaryDistribution(Distribution):
 
 
 class build_py(_build_py):
-    """Add the console-script modules that live in examples/."""
+    """Check the prebuilt extension, then add the console-script modules."""
 
     def run(self):
+        # Not at import time: `pip install -e .`, `pip download` and any
+        # metadata query import this file on trees that have no _C.so.
+        _require_fresh_so()
         super().run()
         dest = Path(self.build_lib) / "torch_lggpu"
         for src, name in CLI_COPIES:
@@ -90,7 +97,5 @@ class bdist_wheel(_bdist_wheel):
         plat = os.environ.get("LGGPU_WHEEL_PLAT", "linux_loongarch64")
         return py, py, plat
 
-
-_require_fresh_so()
 
 setup(distclass=BinaryDistribution, cmdclass={"bdist_wheel": bdist_wheel, "build_py": build_py})

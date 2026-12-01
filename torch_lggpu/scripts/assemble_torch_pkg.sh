@@ -50,8 +50,12 @@ else
   echo "missing $B/bin/torch_shm_manager (build target torch_shm_manager)" >&2
 fi
 
+# version.txt is the source of truth: the literal 2.15.0 this used to write
+# mislabelled every package built from main (version.txt = 2.17.0a0).
+VERSION=$(tr -d '[:space:]' < "$SRC/version.txt" 2>/dev/null)
+: "${VERSION:=unknown}"
 cat > "$PKG/torch/version.py" <<EOF
-__version__ = '2.15.0'
+__version__ = '$VERSION'
 debug = False
 cuda = None
 hip = None
