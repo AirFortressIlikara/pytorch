@@ -782,8 +782,10 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
   const ::at::Tensor w = w_in.is_contiguous() ? w_in : w_in.contiguous();
   const ::at::Tensor s = s_in.is_contiguous() ? s_in : s_in.contiguous();
   // The u4 pack cache keys on the weight's address, which an in-place update
-  // leaves alone; the version counter is what moves.
+  // leaves alone; the version counter is what moves.  The scale pointer is part
+  // of the q4 pack key too, so a rewritten scale has to be stamped as well.
   NoteWeightVersion(w.data_ptr(), LggpuTensorVersion(w));
+  NoteWeightVersion(s.data_ptr(), LggpuTensorVersion(s));
   ::at::Tensor out = x.is_privateuseone() ? empty_memory_format(
                                                 {m, n},
                                                 ::at::kFloat,
@@ -949,7 +951,9 @@ static ::at::Tensor alloc_same_device(const ::at::Tensor& ref) {
   const ::at::Tensor w = w_in.is_contiguous() ? w_in : w_in.contiguous();
   const ::at::Tensor s = s_in.is_contiguous() ? s_in : s_in.contiguous();
   // g_conv_i8_cache keys on the weight's address; a rewritten weight keeps it.
+  // The per-channel scale is part of that entry's identity as well.
   NoteWeightVersion(w.data_ptr(), LggpuTensorVersion(w));
+  NoteWeightVersion(s.data_ptr(), LggpuTensorVersion(s));
   const int64_t N = x.size(0), IC = x.size(1), H = x.size(2), W = x.size(3);
   const int64_t OC = w.size(0), KH = w.size(2), KW = w.size(3);
   const int64_t OH = (H + 2 * ph - KH) / sh + 1;
@@ -1201,7 +1205,9 @@ std::tuple<::at::Tensor, ::at::Tensor> moe_topk_softmax_fused(
   for (int64_t r = 0; r < top_k; ++r) {
     const size_t e = static_cast<size_t>(sel_idx[static_cast<size_t>(r)]);
     NoteWeightVersion(in_w[e].data_ptr(), LggpuTensorVersion(in_w[e]));
+    NoteWeightVersion(in_s[e].data_ptr(), LggpuTensorVersion(in_s[e]));
     NoteWeightVersion(out_w[e].data_ptr(), LggpuTensorVersion(out_w[e]));
+    NoteWeightVersion(out_s[e].data_ptr(), LggpuTensorVersion(out_s[e]));
   }
 
   static std::vector<float> h_buf, act_buf, o_buf, acc_buf;

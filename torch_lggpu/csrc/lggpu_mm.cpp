@@ -479,8 +479,10 @@ at::Tensor weight_int8pack_mm_tensor(
   if (ok) {
     const int64_t m = self.size(0), k = self.size(1), n = mat2.size(0);
     // Same address-keyed caches as mm_tensor: drop the entries for this weight
-    // if it was rewritten in place since the last pack.
+    // (and for its per-column scale, which is part of the packed identity) if
+    // either was rewritten in place since the last pack.
     NoteWeightVersion(mat2.data_ptr(), LggpuTensorVersion(mat2));
+    NoteWeightVersion(scales.data_ptr(), LggpuTensorVersion(scales));
     at::Tensor out = at::empty({m, n}, self.options());
     const BoCtx* a = BoOf(self);
     const BoCtx* w = BoOf(mat2);

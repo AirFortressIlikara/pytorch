@@ -565,6 +565,11 @@ int lggpu_kcd_launch_bo_in_flight(uint64_t lo, uint64_t hi) {
     const uint8_t* base = (const uint8_t*)karg_cpu_slot(s);
     if (base == NULL)
       continue;
+    /* ABI contract: every 64-bit pointer argument in a kernarg block is 8-byte
+     * aligned, so an 8-byte stride visits all of them.  A kernel that packed a
+     * VA at off % 8 == 4 would be missed here and its BO would be freed while
+     * still in flight; if that ever happens this scan has to become byte-wise
+     * (or be replaced by recording the pointers at submit time). */
     for (unsigned off = 0; off + 8u <= 8192u; off += 8u) {
       uint64_t v;
       memcpy(&v, base + off, sizeof v);
