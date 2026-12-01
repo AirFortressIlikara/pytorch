@@ -594,6 +594,60 @@ raise SystemExit(0 if rel <= 1e-5 else 1)
 
     check("compile hproj fires + refreshes", hproj_fuses_and_refreshes)
 
+    def moe_formb_fuses():
+        """fast_hf Form B (ModuleList experts) fused == unfused reference.
+
+        Synthesised from Int4Linear over random fp32 weights, so it needs no
+        checkpoint.  The reference is the same block computed through the
+        unfused expert linears; this validates the fusion wiring, not the
+        kernels.
+        """
+        import torch.nn.functional as F
+
+        from torch_lggpu.fast_hf import _fuse_moe_module
+        from torch_lggpu.quant import Int4Linear
+
+        hid, inter, E, topk = 256, 256, 3, 2
+
+        class Expert(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.gate_up_proj = Int4Linear(torch.randn(2 * inter, hid))
+                self.down_proj = Int4Linear(torch.randn(hid, inter))
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.gate = torch.nn.Linear(hid, E, bias=False)
+                self.experts = torch.nn.ModuleList([Expert() for _ in range(E)])
+                self.top_k = topk
+
+        def ref_of(mod, x):
+            shape = x.shape
+            xf = x.reshape(-1, shape[-1])
+            logits = mod.gate(xf)
+            vals, idx = logits.topk(topk, dim=-1)
+            vals = torch.softmax(vals, dim=-1)
+            out = torch.zeros_like(xf)
+            for t in range(xf.size(0)):
+                for j in range(topk):
+                    e = int(idx[t, j])
+                    gu = mod.experts[e].gate_up_proj(xf[t : t + 1])
+                    g, u = gu.chunk(2, dim=-1)
+                    out[t : t + 1] += vals[t, j] * mod.experts[e].down_proj(F.silu(g) * u)
+            return out.reshape(shape)
+
+        torch.manual_seed(0)
+        mod = Block().to("lggpu")
+        x = torch.randn(1, 1, hid).to("lggpu")
+        ref = ref_of(mod, x)
+        ok = _fuse_moe_module(mod)
+        fused = mod(x)
+        out = fused[0] if isinstance(fused, tuple) else fused
+        return bool(ok and rel_of(out.cpu(), ref.cpu()) <= 1e-4)
+
+    check("fast_hf MoE Form B fused == unfused", moe_formb_fuses)
+
     def moe_inplace_vs_fresh():
         """A rewritten expert must not be served from the pack cache.
 
