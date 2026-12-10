@@ -373,6 +373,11 @@ endif()
 
 option(USE_XPU "Use XPU" ON)
 option(USE_MTIA "Use MTIA" OFF)
+option(USE_LGGPU "Use LGGPU (Loongson LG200)" OFF)
+set(LGGPU_KERNEL_DIR "" CACHE PATH
+    "Directory of prebuilt .lgb kernel images to embed when USE_LGGPU=ON")
+set(LGGPU_LLVM_ROOT "" CACHE PATH
+    "lg200-llvm checkout used to compile the in-tree .cl kernels when LGGPU_KERNEL_DIR is empty")
 cmake_dependent_option(
   BUILD_LAZY_CUDA_LINALG "Build cuda linalg ops as separate library" ON
   "USE_CUDA AND LINUX AND BUILD_PYTHON" OFF)

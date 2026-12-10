@@ -11,6 +11,13 @@ set(CMAKE_SKIP_BUILD_RPATH  FALSE)
 # Don't use the install-rpath during the build phase
 set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
 set(CMAKE_INSTALL_RPATH "${_rpath_portable_origin}")
+if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch")
+  # Cross builds are packaged straight from the build tree by
+  # tools/lggpu/assemble_torch_pkg.sh, so embed portable $ORIGIN search paths
+  # at link time alongside the build RPATH.
+  set(CMAKE_BUILD_RPATH
+      "${_rpath_portable_origin};${_rpath_portable_origin}/lib;${_rpath_portable_origin}/../lib")
+endif()
 # Automatically add all linked folders that are NOT in the build directory to
 # the rpath (per library?)
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
@@ -1689,6 +1696,26 @@ add_compile_definitions(USE_EXTERNAL_MZCRC)
 add_compile_definitions(MINIZ_DISABLE_ZIP_READER_CRC32_CHECKS)
 
 find_package(ZVECTOR) # s390x simd support
+find_package(LSX) # loongarch 128-bit simd support
+find_package(LASX) # loongarch 256-bit simd support
+if(CXX_LSX_FOUND OR CXX_LASX_FOUND)
+  # The LSX/LASX capabilities compile every CPU kernel multiple times, which pushes
+  # libtorch_cpu.so's .text past the +/-128 MB range of the `b` branch and
+  # makes the link fail with "R_LARCH_B26 truncated".  The medium code model
+  # emits R_LARCH_CALL36 + R_LARCH_RELAX, which the linker relaxes into a long
+  # call; the normal model cannot.  (This GCC's -mcmodel=large is not
+  # implemented: it warns and falls back to normal.)
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-mcmodel=medium" CXX_SUPPORTS_MCMODEL_MEDIUM)
+  if(CXX_SUPPORTS_MCMODEL_MEDIUM)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mcmodel=medium")
+    foreach(_mc_target IN ITEMS libprotobuf libprotobuf-lite libprotoc onnx onnx_proto cpuinfo)
+      if(TARGET ${_mc_target})
+        target_compile_options(${_mc_target} PRIVATE -mcmodel=medium)
+      endif()
+    endforeach()
+  endif()
+endif()
 
 #
 # End ATen checks
