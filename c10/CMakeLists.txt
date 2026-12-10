@@ -34,6 +34,7 @@ set(C10_USE_ROCM_KERNEL_ASSERT ${USE_ROCM_KERNEL_ASSERT})  # also used in torch/
           core/impl/*.cpp
           mobile/*.cpp
           macros/*.cpp
+          lggpu/*.cpp
           util/*.cpp
         )
   file(GLOB C10_HEADERS CONFIGURE_DEPENDS
@@ -42,6 +43,7 @@ set(C10_USE_ROCM_KERNEL_ASSERT ${USE_ROCM_KERNEL_ASSERT})  # also used in torch/
           core/impl/*.h
           mobile/*.h
           macros/*.h
+          lggpu/*.h
           util/*.h
         )
 if(NOT BUILD_LIBTORCHLESS)
@@ -199,6 +201,16 @@ endif()
 
 if(USE_XPU)
   add_subdirectory(xpu)
+endif()
+
+if(USE_LGGPU)
+  add_subdirectory(lggpu)
+  # c10 compiles with -fvisibility=hidden, but the KCD layer has to stay visible
+  # to the torch_cpu TUs that link it (the LGGPU kernels and the allocator). Source-file
+  # properties only take effect in the directory that owns the target, so the
+  # override is set here rather than in c10/lggpu/CMakeLists.txt.
+  set_source_files_properties(${LGGPU_KCD_SOURCES} PROPERTIES
+      COMPILE_OPTIONS "-fvisibility=default;-D_GNU_SOURCE;-std=gnu11")
 endif()
 
 if(NOT BUILD_LIBTORCHLESS)
