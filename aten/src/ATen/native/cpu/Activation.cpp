@@ -20,6 +20,13 @@
 #include <ATen/native/cpu/Loops.h>
 #include <ATen/Parallel.h>
 
+#if defined(CPU_CAPABILITY_LSX)
+#include <ATen/native/cpu/LsxOps.h>
+#include <ATen/native/cpu/LsxVec.h>
+
+#include <atomic>
+#endif
+
 #include <c10/core/Scalar.h>
 
 namespace at::native {
@@ -286,7 +293,65 @@ void elu_backward_kernel(TensorIteratorBase& it, const Scalar& alpha, const Scal
 // TODO(yangxm): Add another fast kernel using formula
 // y = 0.5x * (1 + tanh(sqrt(2/Pi) * (x + 0.044715x^3)))
 // and the fast tanh impl from Eigen.
+#if defined(CPU_CAPABILITY_LSX)
+// The lsx_* activation micro-kernels cut their tails (x <= -14 -> 0 for gelu,
+// x <= -88 -> 0 for silu), which turns -inf into 0 where ATen returns NaN, so a
+// non-finite input has to stay on the generic loop. x - x is 0 for every finite
+// value and NaN for +-inf/NaN, so one vector pass over the input decides it.
+bool lsx_all_finite(const float* p, int64_t n) {
+  const int64_t n4 = n & ~3ll;
+  std::atomic<bool> finite{true};
+  at::parallel_for(0, n4, 16384, [&](int64_t begin, int64_t end) {
+    v4f acc = {0.f, 0.f, 0.f, 0.f};
+    for (int64_t i = begin; i < end; i += 4) {
+      const v4f x = load_u4(p + i);
+      acc = acc + (x - x);
+    }
+    if (hsum4(acc) != 0.f) {
+      finite.store(false, std::memory_order_relaxed);
+    }
+  });
+  if (!finite.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  float tail = 0.f;
+  for (int64_t i = n4; i < n; ++i) {
+    tail += p[i] - p[i];
+  }
+  return tail == 0.f;
+}
+
+// TensorIterator operand order is (output, input0); see
+// TensorIteratorBase::build_unary_float_op and cpu_kernel_vec in Loops.h.
+bool lsx_unary_f32_fast_path(
+    TensorIteratorBase& it,
+    const float*& in,
+    float*& out) {
+  if (it.common_dtype() != ScalarType::Float ||
+      it.dtype(0) != ScalarType::Float || it.dtype(1) != ScalarType::Float ||
+      it.is_scalar(1) || !it.is_contiguous() || at::in_parallel_region() ||
+      it.numel() <= 0) {
+    return false;
+  }
+  out = static_cast<float*>(it.data_ptr(0));
+  in = static_cast<const float*>(it.data_ptr(1));
+  // lsx_* declare their pointers __restrict__, so in-place has to fall back.
+  return out != nullptr && in != nullptr && out != in;
+}
+#endif
+
 void GeluKernelImpl(TensorIteratorBase& it, GeluType approximate) {
+#if defined(CPU_CAPABILITY_LSX)
+  {
+    const float* in = nullptr;
+    float* out = nullptr;
+    if (lsx_unary_f32_fast_path(it, in, out) &&
+        lsx_all_finite(in, it.numel())) {
+      lsx_gelu_f32(in, out, it.numel(), approximate == GeluType::Tanh ? 1 : 0);
+      return;
+    }
+  }
+#endif
   auto grain_size = at::internal::GRAIN_SIZE;
   // Numbers based on benchmarking.
   // Benchmark: benchmarks/operator_benchmarks/pt/gelu_test.py
@@ -1122,6 +1187,17 @@ void glu_backward_kernel(TensorIterator& iter) {
 }
 
 void silu_kernel(TensorIteratorBase& iter) {
+#if defined(CPU_CAPABILITY_LSX)
+  {
+    const float* in = nullptr;
+    float* out = nullptr;
+    if (lsx_unary_f32_fast_path(iter, in, out) &&
+        lsx_all_finite(in, iter.numel())) {
+      lsx_silu_f32(in, out, iter.numel());
+      return;
+    }
+  }
+#endif
   if (at::isReducedFloatingType(iter.dtype())) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(iter.dtype(), "silu_cpu", [&]() {
       const Vectorized<float> kOneVec(1.0f);

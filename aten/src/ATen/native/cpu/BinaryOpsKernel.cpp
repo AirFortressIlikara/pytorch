@@ -13,6 +13,7 @@
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/cpu/LogAddExp.h>
 #include <ATen/native/cpu/Loops.h>
+#include <ATen/native/cpu/LsxOps.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/TypeSafeSignMath.h>
 #include <c10/util/generic_math.h>
@@ -125,6 +126,26 @@ void atan2_kernel(TensorIteratorBase& iter) {
 
 void mul_kernel(TensorIteratorBase& iter) {
   auto dtype = iter.common_dtype();
+#if defined(CPU_CAPABILITY_LSX)
+  if (dtype == ScalarType::Float && iter.dtype(0) == ScalarType::Float &&
+      iter.dtype(1) == ScalarType::Float &&
+      iter.dtype(2) == ScalarType::Float && !iter.is_scalar(1) &&
+      !iter.is_scalar(2) && iter.is_contiguous() && !at::in_parallel_region() &&
+      iter.numel() > 0) {
+    // TensorIterator operand order is (output, input0, input1); see
+    // TensorIteratorBase::build_binary_op and cpu_kernel_vec in Loops.h.
+    auto* out = static_cast<float*>(iter.data_ptr(0));
+    const auto* a = static_cast<const float*>(iter.data_ptr(1));
+    const auto* b = static_cast<const float*>(iter.data_ptr(2));
+    // lsx_ew_f32 declares its pointers __restrict__, so an in-place call
+    // (out == a or out == b) has to stay on the generic loop.
+    if (out != nullptr && a != nullptr && b != nullptr && out != a &&
+        out != b) {
+      lsx_ew_f32(1, a, b, out, iter.numel());
+      return;
+    }
+  }
+#endif
   if (dtype == ScalarType::Bool) {
     cpu_kernel(iter, [=](bool a, bool b) -> bool { return a && b; });
   } else if (dtype == kComplexHalf) {
