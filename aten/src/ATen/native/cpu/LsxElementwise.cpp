@@ -4,10 +4,8 @@
 // the LSX CPU path. All of them take raw host pointers: no tensor, no device,
 // no allocation.
 //
-// Moved out of lggpu/csrc/lggpu_uma_ops.cpp on 2026-12-04. The exported
-// prefix (lggpu_uma_ -> lsx_) is the only identifier change; a later
-// clang-format pass re-wrapped lines, so scripts/check_split.py compares the
-// code with whitespace and comments folded.
+// Moved out of lggpu/csrc/lggpu_uma_ops.cpp on 2026-12-04 with the exported
+// prefix changed from lggpu_uma_ to lsx_.
 #include <ATen/ATen.h>
 #include <ATen/native/cpu/LsxOps.h>
 #include <ATen/native/cpu/LsxVec.h>
@@ -177,6 +175,44 @@ float lsx_sum_f32(const float* __restrict__ x, int64_t n) {
   for (; i < n; ++i)
     sum += x[i];
   return sum;
+}
+
+void lsx_add_inplace_f32(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int64_t n) {
+  const int64_t n4 = n & ~3ll;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 16384)
+#endif
+  for (int64_t i = 0; i < n4; i += 4) {
+    store_u4(dst + i, load_u4(dst + i) + load_u4(src + i));
+  }
+  for (int64_t i = n4; i < n; ++i)
+    dst[i] += src[i];
+}
+
+void lsx_add_bias_rows_strided_inplace_f32(
+    float* __restrict__ out,
+    int64_t out_stride,
+    const float* __restrict__ bias,
+    int64_t m,
+    int64_t n) {
+  if (bias == nullptr || m <= 0 || n <= 0)
+    return;
+  const int64_t n4 = n & ~3ll;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (m * n >= 16384)
+#endif
+  for (int64_t r = 0; r < m; ++r) {
+    float* dst = out + r * out_stride;
+    for (int64_t c = 0; c < n4; c += 4) {
+      store_u4(dst + c, load_u4(dst + c) + load_u4(bias + c));
+    }
+    for (int64_t c = n4; c < n; ++c) {
+      dst[c] += bias[c];
+    }
+  }
 }
 
 void lsx_ew_broadcast_f32(

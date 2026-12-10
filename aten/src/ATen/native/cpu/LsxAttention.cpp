@@ -3,13 +3,10 @@
 // Attention kernels for ATen host helpers: RoPE and the two GQA attention entry
 // points (fp32 KV cache and fp16 KV cache).
 //
-// Moved out of lggpu/csrc/lggpu_uma_ops.cpp on 2026-12-04.  The exported
-// prefix (lggpu_uma_ -> lsx_) is the only identifier change; a later
-// clang-format pass re-wrapped lines, so scripts/check_split.py compares the
-// code with whitespace and comments folded.  The FlashAttention-2 style
-// 32-token online
-// softmax block readers are unchanged, including the f16 load-and-broadcast
-// helpers that flush subnormals on purpose.
+// Moved out of lggpu/csrc/lggpu_uma_ops.cpp on 2026-12-04 with the exported
+// prefix changed from lggpu_uma_ to lsx_. The FlashAttention-2 style 32-token
+// online softmax block readers are unchanged, including the f16
+// load-and-broadcast helpers that flush subnormals on purpose.
 #if defined(CPU_CAPABILITY_LSX)
 
 #include <lsxintrin.h>
@@ -1190,6 +1187,355 @@ void lsx_gqa_attention_f16kv_f32(
       store_u4(ob + d, load_u4(acc.data() + d) * iv);
     for (int64_t d = d4; d < D; ++d)
       ob[d] = acc[static_cast<size_t>(d)] * inv_l;
+  }
+}
+
+void lsx_gated_delta_net_f32(
+    const float* __restrict__ qkvz,
+    const float* __restrict__ ba,
+    const float* __restrict__ conv_w,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ ssm_norm_w,
+    float* __restrict__ conv_state,
+    float* __restrict__ ssm_state,
+    float* __restrict__ out,
+    int64_t B,
+    int64_t S,
+    int64_t Hk,
+    int64_t Hv,
+    int64_t D,
+    int64_t K,
+    float eps) {
+  if (B <= 0 || S <= 0 || Hv <= 0 || Hk <= 0 || D <= 0 || K <= 0)
+    return;
+  const int64_t rep = Hv / Hk;
+  const int64_t key_dim = Hk * D;
+  const int64_t value_dim = Hv * D;
+  const int64_t conv_dim = 2 * key_dim + value_dim;
+  const int64_t qkvz_stride = conv_dim + value_dim;
+  const int64_t cs_w = K - 1;
+  const int64_t d4 = D & ~3ll;
+  const float scale_q = 1.0f / std::sqrt(static_cast<float>(D));
+
+  std::vector<float> conv_buf(static_cast<size_t>(B * S * conv_dim));
+
+  // Step 1: causal depthwise conv1d + silu and in-place conv_state update.
+  const int64_t total_bc = B * conv_dim;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (total_bc * S >= 1024)
+#endif
+  for (int64_t bc = 0; bc < total_bc; ++bc) {
+    const int64_t b = bc / conv_dim;
+    const int64_t c = bc % conv_dim;
+    float* cs_row = (cs_w > 0) ? (conv_state + bc * cs_w) : nullptr;
+    const float* cw_row = conv_w + c * K;
+    const float* qkv_col = qkvz + b * S * qkvz_stride + c;
+    float* cb_col = conv_buf.data() + b * S * conv_dim + c;
+
+    for (int64_t t = 0; t < S; ++t) {
+      float acc = 0.0f;
+      for (int64_t k_idx = 0; k_idx < K; ++k_idx) {
+        const int64_t u = t + k_idx;
+        const float xv =
+            (u < cs_w) ? cs_row[u] : qkv_col[(u - cs_w) * qkvz_stride];
+        acc += xv * cw_row[k_idx];
+      }
+      cb_col[t * conv_dim] = acc / (1.0f + std::exp(-acc));
+    }
+
+    if (cs_w > 0) {
+      constexpr int64_t kMaxCs = 16;
+      float tmp_s[kMaxCs];
+      std::vector<float> heap_s;
+      float* next_s = (cs_w <= kMaxCs)
+          ? tmp_s
+          : (heap_s.resize(static_cast<size_t>(cs_w)), heap_s.data());
+      for (int64_t j = 0; j < cs_w; ++j) {
+        const int64_t u = S + j;
+        next_s[j] = (u < cs_w) ? cs_row[u] : qkv_col[(u - cs_w) * qkvz_stride];
+      }
+      std::memcpy(cs_row, next_s, static_cast<size_t>(cs_w) * sizeof(float));
+    }
+  }
+
+  // Step 2: per-(b, hv) L2 norm, state decay/update/read, and gated RMSNorm.
+  const int64_t total_heads = B * Hv;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (total_heads >= 2)
+#endif
+  for (int64_t bh = 0; bh < total_heads; ++bh) {
+    const int64_t b = bh / Hv;
+    const int64_t hv = bh % Hv;
+    const int64_t hk = hv / rep;
+    float* S_mat = ssm_state + bh * D * D;
+
+    constexpr int64_t kMaxStackD = 256;
+    float stack_buf[4 * kMaxStackD];
+    std::vector<float> heap_buf;
+    float* work = (D <= kMaxStackD)
+        ? stack_buf
+        : (heap_buf.resize(static_cast<size_t>(4 * D)), heap_buf.data());
+    float* q_loc = work;
+    float* k_loc = work + D;
+    float* sk_loc = work + 2 * D;
+    float* out_loc = work + 3 * D;
+
+    for (int64_t t = 0; t < S; ++t) {
+      const float* ba_t = ba + (b * S + t) * (2 * Hv);
+      const float beta_t = 1.0f / (1.0f + std::exp(-ba_t[hv]));
+      const float a_in = ba_t[Hv + hv] + dt_bias[hv];
+      const float sp = (a_in > 20.0f) ? a_in : std::log1p(std::exp(a_in));
+      const float decay_t = std::exp(sp * ssm_a[hv]);
+
+      const float* cb_t = conv_buf.data() + (b * S + t) * conv_dim;
+      const float* q_src = cb_t + hk * D;
+      const float* k_src = cb_t + key_dim + hk * D;
+      const float* v_src = cb_t + 2 * key_dim + hv * D;
+
+      v4f sq_qv = {0.f, 0.f, 0.f, 0.f};
+      v4f sq_kv = {0.f, 0.f, 0.f, 0.f};
+      for (int64_t d = 0; d < d4; d += 4) {
+        const v4f qv = load_u4(q_src + d);
+        const v4f kv = load_u4(k_src + d);
+        sq_qv = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+            reinterpret_cast<__m128>(qv),
+            reinterpret_cast<__m128>(qv),
+            reinterpret_cast<__m128>(sq_qv)));
+        sq_kv = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+            reinterpret_cast<__m128>(kv),
+            reinterpret_cast<__m128>(kv),
+            reinterpret_cast<__m128>(sq_kv)));
+      }
+      float sq_q = hsum4(sq_qv);
+      float sq_k = hsum4(sq_kv);
+      for (int64_t d = d4; d < D; ++d) {
+        sq_q += q_src[d] * q_src[d];
+        sq_k += k_src[d] * k_src[d];
+      }
+      const float inv_q = scale_q / std::max(std::sqrt(sq_q), eps);
+      const float inv_k = 1.0f / std::max(std::sqrt(sq_k), eps);
+      const v4f iqv = {inv_q, inv_q, inv_q, inv_q};
+      const v4f ikv = {inv_k, inv_k, inv_k, inv_k};
+      for (int64_t d = 0; d < d4; d += 4) {
+        store_u4(q_loc + d, load_u4(q_src + d) * iqv);
+        store_u4(k_loc + d, load_u4(k_src + d) * ikv);
+      }
+      for (int64_t d = d4; d < D; ++d) {
+        q_loc[d] = q_src[d] * inv_q;
+        k_loc[d] = k_src[d] * inv_k;
+      }
+
+      // Pass 1: decay S and compute sk = k @ S.
+      std::memset(sk_loc, 0, static_cast<size_t>(D) * sizeof(float));
+      const v4f dec_v = {decay_t, decay_t, decay_t, decay_t};
+      int64_t r = 0;
+      for (; r + 3 < D; r += 4) {
+        float* sr0 = S_mat + (r + 0) * D;
+        float* sr1 = S_mat + (r + 1) * D;
+        float* sr2 = S_mat + (r + 2) * D;
+        float* sr3 = S_mat + (r + 3) * D;
+        const v4f k0 = {k_loc[r + 0], k_loc[r + 0], k_loc[r + 0], k_loc[r + 0]};
+        const v4f k1 = {k_loc[r + 1], k_loc[r + 1], k_loc[r + 1], k_loc[r + 1]};
+        const v4f k2 = {k_loc[r + 2], k_loc[r + 2], k_loc[r + 2], k_loc[r + 2]};
+        const v4f k3 = {k_loc[r + 3], k_loc[r + 3], k_loc[r + 3], k_loc[r + 3]};
+        for (int64_t c = 0; c < d4; c += 4) {
+          const v4f sv0 = load_u4(sr0 + c) * dec_v;
+          const v4f sv1 = load_u4(sr1 + c) * dec_v;
+          const v4f sv2 = load_u4(sr2 + c) * dec_v;
+          const v4f sv3 = load_u4(sr3 + c) * dec_v;
+          store_u4(sr0 + c, sv0);
+          store_u4(sr1 + c, sv1);
+          store_u4(sr2 + c, sv2);
+          store_u4(sr3 + c, sv3);
+          v4f acc = load_u4(sk_loc + c);
+          acc = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(k0),
+              reinterpret_cast<__m128>(sv0),
+              reinterpret_cast<__m128>(acc)));
+          acc = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(k1),
+              reinterpret_cast<__m128>(sv1),
+              reinterpret_cast<__m128>(acc)));
+          acc = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(k2),
+              reinterpret_cast<__m128>(sv2),
+              reinterpret_cast<__m128>(acc)));
+          acc = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(k3),
+              reinterpret_cast<__m128>(sv3),
+              reinterpret_cast<__m128>(acc)));
+          store_u4(sk_loc + c, acc);
+        }
+        for (int64_t c = d4; c < D; ++c) {
+          const float sv0 = sr0[c] * decay_t;
+          const float sv1 = sr1[c] * decay_t;
+          const float sv2 = sr2[c] * decay_t;
+          const float sv3 = sr3[c] * decay_t;
+          sr0[c] = sv0;
+          sr1[c] = sv1;
+          sr2[c] = sv2;
+          sr3[c] = sv3;
+          sk_loc[c] += k_loc[r + 0] * sv0 + k_loc[r + 1] * sv1 +
+              k_loc[r + 2] * sv2 + k_loc[r + 3] * sv3;
+        }
+      }
+      for (; r < D; ++r) {
+        float* sr = S_mat + r * D;
+        const float kr = k_loc[r];
+        const v4f kv = {kr, kr, kr, kr};
+        for (int64_t c = 0; c < d4; c += 4) {
+          const v4f sv = load_u4(sr + c) * dec_v;
+          store_u4(sr + c, sv);
+          const v4f acc = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(kv),
+              reinterpret_cast<__m128>(sv),
+              reinterpret_cast<__m128>(load_u4(sk_loc + c))));
+          store_u4(sk_loc + c, acc);
+        }
+        for (int64_t c = d4; c < D; ++c) {
+          const float sv = sr[c] * decay_t;
+          sr[c] = sv;
+          sk_loc[c] += kr * sv;
+        }
+      }
+
+      // Compute delta = (v - sk) * beta in place inside sk_loc.
+      const v4f betav = {beta_t, beta_t, beta_t, beta_t};
+      for (int64_t c = 0; c < d4; c += 4) {
+        store_u4(
+            sk_loc + c, (load_u4(v_src + c) - load_u4(sk_loc + c)) * betav);
+      }
+      for (int64_t c = d4; c < D; ++c) {
+        sk_loc[c] = (v_src[c] - sk_loc[c]) * beta_t;
+      }
+
+      // Pass 2: S += outer(k, delta) and out = q @ S.
+      std::memset(out_loc, 0, static_cast<size_t>(D) * sizeof(float));
+      r = 0;
+      for (; r + 3 < D; r += 4) {
+        float* sr0 = S_mat + (r + 0) * D;
+        float* sr1 = S_mat + (r + 1) * D;
+        float* sr2 = S_mat + (r + 2) * D;
+        float* sr3 = S_mat + (r + 3) * D;
+        const v4f k0 = {k_loc[r + 0], k_loc[r + 0], k_loc[r + 0], k_loc[r + 0]};
+        const v4f k1 = {k_loc[r + 1], k_loc[r + 1], k_loc[r + 1], k_loc[r + 1]};
+        const v4f k2 = {k_loc[r + 2], k_loc[r + 2], k_loc[r + 2], k_loc[r + 2]};
+        const v4f k3 = {k_loc[r + 3], k_loc[r + 3], k_loc[r + 3], k_loc[r + 3]};
+        const v4f q0 = {q_loc[r + 0], q_loc[r + 0], q_loc[r + 0], q_loc[r + 0]};
+        const v4f q1 = {q_loc[r + 1], q_loc[r + 1], q_loc[r + 1], q_loc[r + 1]};
+        const v4f q2 = {q_loc[r + 2], q_loc[r + 2], q_loc[r + 2], q_loc[r + 2]};
+        const v4f q3 = {q_loc[r + 3], q_loc[r + 3], q_loc[r + 3], q_loc[r + 3]};
+        for (int64_t c = 0; c < d4; c += 4) {
+          const v4f dv = load_u4(sk_loc + c);
+          const v4f sv0 = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(k0),
+              reinterpret_cast<__m128>(dv),
+              reinterpret_cast<__m128>(load_u4(sr0 + c))));
+          const v4f sv1 = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(k1),
+              reinterpret_cast<__m128>(dv),
+              reinterpret_cast<__m128>(load_u4(sr1 + c))));
+          const v4f sv2 = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(k2),
+              reinterpret_cast<__m128>(dv),
+              reinterpret_cast<__m128>(load_u4(sr2 + c))));
+          const v4f sv3 = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(k3),
+              reinterpret_cast<__m128>(dv),
+              reinterpret_cast<__m128>(load_u4(sr3 + c))));
+          store_u4(sr0 + c, sv0);
+          store_u4(sr1 + c, sv1);
+          store_u4(sr2 + c, sv2);
+          store_u4(sr3 + c, sv3);
+          v4f oacc = load_u4(out_loc + c);
+          oacc = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(q0),
+              reinterpret_cast<__m128>(sv0),
+              reinterpret_cast<__m128>(oacc)));
+          oacc = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(q1),
+              reinterpret_cast<__m128>(sv1),
+              reinterpret_cast<__m128>(oacc)));
+          oacc = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(q2),
+              reinterpret_cast<__m128>(sv2),
+              reinterpret_cast<__m128>(oacc)));
+          oacc = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(q3),
+              reinterpret_cast<__m128>(sv3),
+              reinterpret_cast<__m128>(oacc)));
+          store_u4(out_loc + c, oacc);
+        }
+        for (int64_t c = d4; c < D; ++c) {
+          const float dc = sk_loc[c];
+          const float sv0 = sr0[c] + k_loc[r + 0] * dc;
+          const float sv1 = sr1[c] + k_loc[r + 1] * dc;
+          const float sv2 = sr2[c] + k_loc[r + 2] * dc;
+          const float sv3 = sr3[c] + k_loc[r + 3] * dc;
+          sr0[c] = sv0;
+          sr1[c] = sv1;
+          sr2[c] = sv2;
+          sr3[c] = sv3;
+          out_loc[c] += q_loc[r + 0] * sv0 + q_loc[r + 1] * sv1 +
+              q_loc[r + 2] * sv2 + q_loc[r + 3] * sv3;
+        }
+      }
+      for (; r < D; ++r) {
+        float* sr = S_mat + r * D;
+        const v4f kv = {k_loc[r], k_loc[r], k_loc[r], k_loc[r]};
+        const v4f qv = {q_loc[r], q_loc[r], q_loc[r], q_loc[r]};
+        for (int64_t c = 0; c < d4; c += 4) {
+          const v4f sv = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(kv),
+              reinterpret_cast<__m128>(load_u4(sk_loc + c)),
+              reinterpret_cast<__m128>(load_u4(sr + c))));
+          store_u4(sr + c, sv);
+          const v4f oacc = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+              reinterpret_cast<__m128>(qv),
+              reinterpret_cast<__m128>(sv),
+              reinterpret_cast<__m128>(load_u4(out_loc + c))));
+          store_u4(out_loc + c, oacc);
+        }
+        for (int64_t c = d4; c < D; ++c) {
+          const float sv = sr[c] + k_loc[r] * sk_loc[c];
+          sr[c] = sv;
+          out_loc[c] += q_loc[r] * sv;
+        }
+      }
+
+      // Gated RMSNorm: rms_norm(out_loc, ssm_norm_w, eps) * silu(z).
+      v4f msv = {0.f, 0.f, 0.f, 0.f};
+      for (int64_t c = 0; c < d4; c += 4) {
+        const v4f ov = load_u4(out_loc + c);
+        msv = reinterpret_cast<v4f>(__lsx_vfmadd_s(
+            reinterpret_cast<__m128>(ov),
+            reinterpret_cast<__m128>(ov),
+            reinterpret_cast<__m128>(msv)));
+      }
+      float sq_out = hsum4(msv);
+      for (int64_t c = d4; c < D; ++c) {
+        sq_out += out_loc[c] * out_loc[c];
+      }
+      const float inv_rms =
+          1.0f / std::sqrt(sq_out / static_cast<float>(D) + eps);
+      const v4f irmv = {inv_rms, inv_rms, inv_rms, inv_rms};
+      constexpr v4f kOne = {1.f, 1.f, 1.f, 1.f};
+      const float* z_src = qkvz + (b * S + t) * qkvz_stride + conv_dim + hv * D;
+      float* y_dst = out + (b * S + t) * value_dim + hv * D;
+      for (int64_t c = 0; c < d4; c += 4) {
+        const v4f zv = load_u4(z_src + c);
+        const v4f sig_z = zv / (kOne + fast_vexp4(-zv));
+        const v4f norm_v =
+            load_u4(out_loc + c) * irmv * load_u4(ssm_norm_w + c);
+        store_u4(y_dst + c, norm_v * sig_z);
+      }
+      for (int64_t c = d4; c < D; ++c) {
+        const float zv = z_src[c];
+        const float sig_z = zv / (1.0f + std::exp(-zv));
+        y_dst[c] = (out_loc[c] * inv_rms * ssm_norm_w[c]) * sig_z;
+      }
+    }
   }
 }
 

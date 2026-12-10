@@ -163,6 +163,27 @@ TORCH_API void lsx_gqa_attention_f16kv_f32(
     float scale,
     int causal);
 
+// Fused causal conv1d+silu, L2-normalized GatedDeltaNet recurrence, and gated
+// RMSNorm (conv_state [B, conv_dim, K-1] and ssm_state [B, Hv, D, D] are
+// updated in place).
+TORCH_API void lsx_gated_delta_net_f32(
+    const float* qkvz,
+    const float* ba,
+    const float* conv_w,
+    const float* dt_bias,
+    const float* ssm_a,
+    const float* ssm_norm_w,
+    float* conv_state,
+    float* ssm_state,
+    float* out,
+    int64_t B,
+    int64_t S,
+    int64_t Hk,
+    int64_t Hv,
+    int64_t D,
+    int64_t K,
+    float eps);
+
 // ------------------------------------------------------------ elementwise ops
 
 // Binary op table shared with the backend (add/sub/mul/... by index).
@@ -223,6 +244,17 @@ TORCH_API void lasx_upsample_nearest2d_f32(
 // Full sum of the buffer. Used as the int8 GEMV's activation-scale probe,
 // which is why it is a plain float return instead of an out pointer.
 TORCH_API float lsx_sum_f32(const float* x, int64_t n);
+
+// In-place vector addition: dst[i] += src[i] (non-aliasing dst/src).
+TORCH_API void lsx_add_inplace_f32(float* dst, const float* src, int64_t n);
+
+// In-place row-broadcast bias addition: out[r * out_stride + c] += bias[c].
+TORCH_API void lsx_add_bias_rows_strided_inplace_f32(
+    float* out,
+    int64_t out_stride,
+    const float* bias,
+    int64_t m,
+    int64_t n);
 
 // -------------------------------------------------------------- host linear
 // ops

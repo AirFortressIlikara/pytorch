@@ -4,10 +4,8 @@
 // matrix-multiply and data-gradient kernels the backend runs on the 8 LA364E
 // cores when the shape never reaches a .lgb image.
 //
-// Moved out of lggpu/csrc/lggpu_uma_ops.cpp on 2026-12-04.  The exported
-// prefix (lggpu_uma_ -> lsx_) is the only identifier change; a later
-// clang-format pass re-wrapped lines, so scripts/check_split.py compares the
-// code with whitespace and comments folded.
+// Moved out of lggpu/csrc/lggpu_uma_ops.cpp on 2026-12-04 with the exported
+// prefix changed from lggpu_uma_ to lsx_.
 #include <ATen/native/cpu/LsxMath.h>
 #include <ATen/native/cpu/LsxOps.h>
 #include <ATen/native/cpu/LsxVec.h>

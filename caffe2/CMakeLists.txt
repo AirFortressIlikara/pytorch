@@ -53,6 +53,76 @@ if(INTERN_BUILD_ATEN_OPS)
 
   # Add source, includes, and libs to lists
   list(APPEND Caffe2_CPU_SRCS ${ATen_CPU_SRCS})
+  # The native LGGPU factories are generated from native_functions.yaml for every
+  # build (like MPS/XPU factories). USE_LGGPU only controls the KCD layer and the
+  # embedded kernel payload; without the extension these factories simply cannot
+  # find an allocator, which is the expected "backend not loaded" error.
+  list(APPEND Caffe2_CPU_SRCS
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/TensorFactory.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/Tensor.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/Copy.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/Activation.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/Attention.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/BinaryOps.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/Convolution.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/Gemm.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/IndexCat.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/Norm.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/Upsample.cpp
+       ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/LggpuKernelHooks.cpp)
+
+  if(USE_LGGPU)
+    # The catch-all DispatchKey::LGGPU fallback.  It registers
+    # TORCH_LIBRARY_IMPL(_, LGGPU, m), so it must only be compiled when the
+    # backend is on: a USE_LGGPU=OFF build must keep refusing LGGPU dispatch.
+    list(APPEND Caffe2_CPU_SRCS
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/lggpu/LggpuFallback.cpp
+         # The LG200 kernel implementations.  They reference the KCD layer and
+         # register the lggpu:: custom ops, so they belong behind USE_LGGPU too.
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/lggpu_core.cpp
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/lggpu_ew.cpp
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/lggpu_mm.cpp
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/lggpu_prefill.cpp
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/lggpu_gemv.cpp
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/lggpu_gemv13.cpp
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/lggpu_fused.cpp
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/lggpu_pack_ops.cpp
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/lggpu_bindings.cpp)
+    # lggpu_pack_ops.cpp uses the 128-bit LSX primitives in
+    # ATen/native/cpu/LsxVec.h, which are guarded by __loongarch_sx, and the
+    # out-of-tree build compiled it at -O3 -fno-math-errno while every other
+    # family TU was -O1.  Keep both so the pack/quantise throughput does not
+    # move with the move.
+    set_source_files_properties(
+      ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/lggpu_pack_ops.cpp
+      PROPERTIES COMPILE_OPTIONS "-O3;-mlsx;-fno-math-errno")
+    # The LG200 kernel images are embedded as C++ byte arrays. This has to live
+    # in the same directory scope as the torch_cpu target that compiles them,
+    # which is why it sits next to include(../cmake/Codegen.cmake) rather than
+    # in aten/src/ATen/CMakeLists.txt: a custom-command OUTPUT declared in
+    # another directory has no rule in caffe2's makefile.
+    include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/Lggpu.cmake)
+    if(LGGPU_KERNEL_DIR)
+      lggpu_embed_kernels(LGGPU_KERNEL_SRCS KERNEL_DIR "${LGGPU_KERNEL_DIR}")
+    else()
+      # Default path: compile the in-tree .cl kernels with lg200-llvm first.
+      lggpu_build_images(LGGPU_IMAGES_DIR OUT_DIR "${CMAKE_BINARY_DIR}/lggpu-kernels")
+      lggpu_embed_kernels(
+        LGGPU_KERNEL_SRCS KERNEL_DIR "${LGGPU_IMAGES_DIR}" GENERATED TRUE
+        EXTRA_DEPENDS "${LGGPU_IMAGES_DIR}/.lggpu-images.stamp")
+    endif()
+    add_custom_target(ATEN_LGGPU_KERNEL_DATA_TARGET DEPENDS ${LGGPU_KERNEL_SRCS})
+    if(TARGET ATEN_LGGPU_IMAGES_TARGET)
+      add_dependencies(ATEN_LGGPU_KERNEL_DATA_TARGET ATEN_LGGPU_IMAGES_TARGET)
+    endif()
+    add_library(ATEN_LGGPU_KERNEL_DATA_LIB INTERFACE)
+    add_dependencies(ATEN_LGGPU_KERNEL_DATA_LIB ATEN_LGGPU_KERNEL_DATA_TARGET)
+    list(APPEND Caffe2_DEPENDENCY_LIBS ATEN_LGGPU_KERNEL_DATA_LIB)
+    list(APPEND Caffe2_CPU_SRCS
+         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/lggpu/LggpuKernelLibrary.cpp
+         ${LGGPU_KERNEL_SRCS})
+  endif()
+
   list(APPEND Caffe2_GPU_SRCS ${ATen_CUDA_CPP_SRCS})
   list(APPEND Caffe2_XPU_SRCS ${ATen_XPU_SRCS})
   list(APPEND Caffe2_XPU_INCLUDE ${ATen_XPU_INCLUDE})
