@@ -1,6 +1,22 @@
 #include <ATen/cpu/Utils.h>
-#if !defined(__s390x__ ) && !defined(__powerpc__)
+#if !defined(__s390x__) && !defined(__powerpc__) && !defined(__loongarch__)
 #include <cpuinfo.h>
+#endif
+#if defined(__linux__) && defined(__loongarch__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#include <cstdlib>
+#include <fstream>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#ifndef HWCAP_LOONGARCH_LSX
+#define HWCAP_LOONGARCH_LSX (1 << 4)
+#endif
+#ifndef HWCAP_LOONGARCH_LASX
+#define HWCAP_LOONGARCH_LASX (1 << 5)
+#endif
 #endif
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -20,6 +36,8 @@ static constexpr const char* get_cpu_architecture() {
   return "s390x";
 #elif defined(__riscv) && (__riscv_xlen == 64)
   return "riscv64";
+#elif defined(__loongarch__) && (__loongarch_grlen == 64)
+  return "loongarch64";
 #else
   return "unknown";
 #endif
@@ -30,7 +48,7 @@ std::unordered_map<std::string, c10::IValue> get_cpu_capabilities() {
 
   capabilities["architecture"] = std::string(get_cpu_architecture());
 
-#if !defined(__s390x__) && !defined(__powerpc__)
+#if !defined(__s390x__) && !defined(__powerpc__) && !defined(__loongarch__)
   if (!cpuinfo_initialize()) {
     return capabilities;
   }
@@ -164,6 +182,140 @@ std::unordered_map<std::string, c10::IValue> get_cpu_capabilities() {
   }
 #endif
 
+#elif defined(__linux__) && defined(__loongarch__)
+  const unsigned long hwcap = getauxval(AT_HWCAP);
+  capabilities["lsx"] = (hwcap & HWCAP_LOONGARCH_LSX) != 0;
+  capabilities["lasx"] = (hwcap & HWCAP_LOONGARCH_LASX) != 0;
+  auto read_sysfs_cache_size = [](int target_level,
+                                  const char* preferred_type,
+                                  const char* fallback_type) -> int64_t {
+    auto trim = [](std::string s) {
+      while (!s.empty() &&
+             (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' ||
+              s.back() == '\t')) {
+        s.pop_back();
+      }
+      const auto first = s.find_first_not_of(" \t");
+      return (first == std::string::npos) ? std::string() : s.substr(first);
+    };
+    for (int idx = 0; idx < 8; ++idx) {
+      const std::string base =
+          "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(idx);
+      std::ifstream level_f(base + "/level");
+      std::ifstream type_f(base + "/type");
+      std::ifstream size_f(base + "/size");
+      if (!level_f || !type_f || !size_f) {
+        continue;
+      }
+      int level = 0;
+      std::string type_str;
+      std::string size_str;
+      if (!(level_f >> level) || !std::getline(type_f, type_str) ||
+          !std::getline(size_f, size_str)) {
+        continue;
+      }
+      type_str = trim(type_str);
+      size_str = trim(size_str);
+      if (level != target_level ||
+          (type_str != preferred_type && type_str != fallback_type)) {
+        continue;
+      }
+      char* end = nullptr;
+      const long long raw = std::strtoll(size_str.c_str(), &end, 10);
+      if (end == size_str.c_str() || raw <= 0) {
+        continue;
+      }
+      long long mult = 1;
+      if (*end == 'K' || *end == 'k') {
+        mult = 1024LL;
+      } else if (*end == 'M' || *end == 'm') {
+        mult = 1024LL * 1024LL;
+      } else if (*end == 'G' || *end == 'g') {
+        mult = 1024LL * 1024LL * 1024LL;
+      }
+      return static_cast<int64_t>(raw * mult);
+    }
+    return 0;
+  };
+#if defined(_SC_LEVEL1_DCACHE_SIZE)
+  {
+    auto value = sysconf(_SC_LEVEL1_DCACHE_SIZE);
+    capabilities["l1d_cache_size"] = static_cast<int64_t>(
+        (value > 0) ? value : read_sysfs_cache_size(1, "Data", "Unified"));
+  }
+#else
+  capabilities["l1d_cache_size"] = read_sysfs_cache_size(1, "Data", "Unified");
+#endif
+#if defined(_SC_LEVEL2_CACHE_SIZE)
+  {
+    auto value = sysconf(_SC_LEVEL2_CACHE_SIZE);
+    capabilities["l2_cache_size"] = static_cast<int64_t>(
+        (value > 0) ? value : read_sysfs_cache_size(2, "Unified", "Data"));
+  }
+#else
+  capabilities["l2_cache_size"] = read_sysfs_cache_size(2, "Unified", "Data");
+#endif
+  {
+    std::ifstream cpuinfo_file("/proc/cpuinfo");
+    std::string line;
+    std::string cpu_name;
+    int64_t logical_cores = 0;
+    int64_t cur_pkg = 0;
+    int64_t cur_core = -1;
+    std::set<int64_t> packages;
+    std::set<std::pair<int64_t, int64_t>> physical_cores;
+    while (std::getline(cpuinfo_file, line)) {
+      const auto colon = line.find(':');
+      if (colon == std::string::npos) {
+        if (cur_core >= 0) {
+          packages.insert(cur_pkg);
+          physical_cores.emplace(cur_pkg, cur_core);
+          cur_pkg = 0;
+          cur_core = -1;
+        }
+        continue;
+      }
+      std::string key = line.substr(0, colon);
+      while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) {
+        key.pop_back();
+      }
+      std::string val = line.substr(colon + 1);
+      const auto first = val.find_first_not_of(" \t");
+      val = (first == std::string::npos) ? std::string() : val.substr(first);
+      if (key == "processor") {
+        ++logical_cores;
+      } else if (key == "Model Name" && cpu_name.empty()) {
+        cpu_name = val;
+      } else if (key == "package") {
+        char* end = nullptr;
+        const long long parsed = std::strtoll(val.c_str(), &end, 10);
+        if (end != val.c_str()) {
+          cur_pkg = static_cast<int64_t>(parsed);
+        }
+      } else if (key == "core") {
+        char* end = nullptr;
+        const long long parsed = std::strtoll(val.c_str(), &end, 10);
+        if (end != val.c_str()) {
+          cur_core = static_cast<int64_t>(parsed);
+        }
+      }
+    }
+    if (cur_core >= 0) {
+      packages.insert(cur_pkg);
+      physical_cores.emplace(cur_pkg, cur_core);
+    }
+    if (!cpu_name.empty()) {
+      capabilities["cpu_name"] = cpu_name;
+    }
+    if (logical_cores <= 0) {
+      logical_cores = static_cast<int64_t>(std::thread::hardware_concurrency());
+    }
+    capabilities["num_sockets"] = static_cast<int64_t>(
+        packages.empty() ? (logical_cores > 0 ? 1 : 0) : packages.size());
+    capabilities["num_physical_cores"] = static_cast<int64_t>(
+        physical_cores.empty() ? logical_cores : physical_cores.size());
+    capabilities["num_logical_cores"] = logical_cores;
+  }
 #elif defined(__s390x__)
 #if defined(_SC_LEVEL1_DCACHE_SIZE)
   {
@@ -184,7 +336,7 @@ std::unordered_map<std::string, c10::IValue> get_cpu_capabilities() {
 }
 
 bool is_avx512_vnni_supported() {
-#if !defined(__s390x__) && !defined(__powerpc__)
+#if !defined(__s390x__) && !defined(__powerpc__) && !defined(__loongarch__)
   return cpuinfo_initialize() && cpuinfo_has_x86_avx512vnni();
 #else
   return false;
@@ -192,7 +344,7 @@ bool is_avx512_vnni_supported() {
 }
 
 static bool is_amx_tile_supported() {
-#if !defined(__s390x__) && !defined(__powerpc__)
+#if !defined(__s390x__) && !defined(__powerpc__) && !defined(__loongarch__)
   return cpuinfo_initialize() && cpuinfo_has_x86_amx_tile();
 #else
   return false;

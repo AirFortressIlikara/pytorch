@@ -102,6 +102,15 @@ std::string get_cpu_capability() {
 #elif defined(HAVE_ZVECTOR_CPU_DEFINITION)
     case native::CPUCapability::ZVECTOR:
       return "Z VECTOR";
+#elif defined(HAVE_LSX_CPU_DEFINITION) || defined(HAVE_LASX_CPU_DEFINITION)
+#if defined(HAVE_LSX_CPU_DEFINITION)
+    case native::CPUCapability::LSX:
+      return "LSX";
+#endif
+#if defined(HAVE_LASX_CPU_DEFINITION)
+    case native::CPUCapability::LASX:
+      return "LASX";
+#endif
 #elif defined(HAVE_SVE_CPU_DEFINITION)
     case native::CPUCapability::SVE128:
       return "SVE128";

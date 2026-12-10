@@ -10,11 +10,18 @@
 #endif
 #include <algorithm>
 
-#if defined(HAVE_ZVECTOR_CPU_DEFINITION) || defined(HAVE_LSX_CPU_DEFINITION)
+#if defined(HAVE_ZVECTOR_CPU_DEFINITION) || \
+    defined(HAVE_LSX_CPU_DEFINITION) || defined(HAVE_LASX_CPU_DEFINITION)
 #include <sys/auxv.h>
 #endif
-#ifdef HAVE_LSX_CPU_DEFINITION
+#if defined(HAVE_LSX_CPU_DEFINITION) || defined(HAVE_LASX_CPU_DEFINITION)
 #include <asm/hwcap.h>
+#ifndef HWCAP_LOONGARCH_LSX
+#define HWCAP_LOONGARCH_LSX (1 << 4)
+#endif
+#ifndef HWCAP_LOONGARCH_LASX
+#define HWCAP_LOONGARCH_LASX (1 << 5)
+#endif
 #endif
 
 namespace at::native {
@@ -26,9 +33,13 @@ static inline bool cpu_has_vxe()
 }
 #endif
 
-#ifdef HAVE_LSX_CPU_DEFINITION
+#if defined(HAVE_LSX_CPU_DEFINITION) || defined(HAVE_LASX_CPU_DEFINITION)
 static inline bool cpu_has_lsx() {
   return (getauxval(AT_HWCAP) & HWCAP_LOONGARCH_LSX) != 0;
+}
+
+static inline bool cpu_has_lasx() {
+  return (getauxval(AT_HWCAP) & HWCAP_LOONGARCH_LASX) != 0;
 }
 #endif
 
@@ -43,10 +54,36 @@ static CPUCapability compute_cpu_capability() {
     if (envar == "zvector") {
       return CPUCapability::ZVECTOR;
     }
-#elif defined(HAVE_LSX_CPU_DEFINITION)
-    if (envar == "lsx") {
-      return CPUCapability::LSX;
+#elif defined(HAVE_LSX_CPU_DEFINITION) || defined(HAVE_LASX_CPU_DEFINITION)
+#ifdef HAVE_LASX_CPU_DEFINITION
+    if (envar == "lasx") {
+      if (cpu_has_lasx()) {
+        return CPUCapability::LASX;
+      }
+      TORCH_WARN(
+          "LASX capability not available on hardware. Falling back to ",
+#ifdef HAVE_LSX_CPU_DEFINITION
+          cpu_has_lsx() ? "LSX" :
+#endif
+                        "DEFAULT");
+#ifdef HAVE_LSX_CPU_DEFINITION
+      if (cpu_has_lsx()) {
+        return CPUCapability::LSX;
+      }
+#endif
+      return CPUCapability::DEFAULT;
     }
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+    if (envar == "lsx") {
+      if (cpu_has_lsx()) {
+        return CPUCapability::LSX;
+      }
+      TORCH_WARN(
+          "LSX capability not available on hardware. Falling back to DEFAULT");
+      return CPUCapability::DEFAULT;
+    }
+#endif
 #elif defined(HAVE_SVE_CPU_DEFINITION)
     int sve_vl = cpuinfo_initialize() ? cpuinfo_get_max_arm_sve_length() : -1;
     if (sve_vl > 0 && cpuinfo_has_arm_bf16()) {
@@ -130,6 +167,11 @@ static CPUCapability compute_cpu_capability() {
       return CPUCapability::SVE128;
   }
 #endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+  if (cpu_has_lasx()) {
+    return CPUCapability::LASX;
+  }
+#endif
 #ifdef HAVE_LSX_CPU_DEFINITION
   if (cpu_has_lsx()) {
     return CPUCapability::LSX;
@@ -165,6 +207,10 @@ DispatchResult DispatchStubImpl::try_get_call_ptr(
 #ifdef HAVE_LSX_CPU_DEFINITION
     ,
     void* LSX
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+    ,
+    void* LASX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
   , void *SVE128
@@ -208,6 +254,10 @@ DispatchResult DispatchStubImpl::try_get_call_ptr(
 #ifdef HAVE_LSX_CPU_DEFINITION
             ,
             LSX
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+            ,
+            LASX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
           , SVE128
@@ -268,6 +318,10 @@ void* DispatchStubImpl::get_call_ptr(
     ,
     void* LSX
 #endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+    ,
+    void* LASX
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
   , void *SVE128
   , void *SVE256
@@ -296,6 +350,10 @@ void* DispatchStubImpl::get_call_ptr(
 #ifdef HAVE_LSX_CPU_DEFINITION
       ,
       LSX
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+      ,
+      LASX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
       ,
@@ -337,6 +395,10 @@ DispatchResult DispatchStubImpl::try_choose_cpu_impl(
     ,
     void* LSX
 #endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+    ,
+    void* LASX
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
     , void *SVE128
     , void *SVE256
@@ -371,6 +433,20 @@ DispatchResult DispatchStubImpl::try_choose_cpu_impl(
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
   if (capability >= static_cast<int>(CPUCapability::ZVECTOR)) {
     return ZVECTOR != nullptr ? DispatchResult(ZVECTOR) : ErrorType::MissingDeviceKernel;
+  }
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+  if (capability >= static_cast<int>(CPUCapability::LASX)) {
+    if (!LASX) [[unlikely]] {
+#ifdef HAVE_LSX_CPU_DEFINITION
+      if (LSX) {
+        return DispatchResult(LSX);
+      }
+#endif
+      return DEFAULT != nullptr ? DispatchResult(DEFAULT)
+                                : ErrorType::MissingDeviceKernel;
+    }
+    return DispatchResult(LASX);
   }
 #endif
 #ifdef HAVE_LSX_CPU_DEFINITION
@@ -417,6 +493,10 @@ void* DispatchStubImpl::choose_cpu_impl(
     ,
     void* LSX
 #endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+    ,
+    void* LASX
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
   , void *SVE128
   , void *SVE256
@@ -454,6 +534,20 @@ void* DispatchStubImpl::choose_cpu_impl(
   if (capability >= static_cast<int>(CPUCapability::ZVECTOR)) {
     TORCH_INTERNAL_ASSERT(ZVECTOR, "DispatchStub: missing ZVECTOR kernel");
     return ZVECTOR;
+  }
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+  if (capability >= static_cast<int>(CPUCapability::LASX)) {
+    if (!LASX) [[unlikely]] {
+#ifdef HAVE_LSX_CPU_DEFINITION
+      if (LSX) {
+        return LSX;
+      }
+#endif
+      TORCH_INTERNAL_ASSERT(DEFAULT, "DispatchStub: missing default kernel");
+      return DEFAULT;
+    }
+    return LASX;
   }
 #endif
 #ifdef HAVE_LSX_CPU_DEFINITION

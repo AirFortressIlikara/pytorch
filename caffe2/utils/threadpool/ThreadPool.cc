@@ -1,7 +1,7 @@
 #include "caffe2/utils/threadpool/ThreadPool.h"
 #include "WorkersPool.h"
 
-#if !defined(__s390x__) && !defined(__powerpc__)
+#if !defined(__s390x__) && !defined(__powerpc__) && !defined(__loongarch__)
 #include <cpuinfo.h>
 #else
 #include <thread>
@@ -44,7 +44,7 @@ namespace {
 }
 
 size_t getDefaultNumThreads() {
-#if !defined(__s390x__) && !defined(__powerpc__)
+#if !defined(__s390x__) && !defined(__powerpc__) && !defined(__loongarch__)
   auto numThreads = 1U;
   if (cpuinfo_initialize()) {
     numThreads = std::max(cpuinfo_get_processors_count(), 1U);

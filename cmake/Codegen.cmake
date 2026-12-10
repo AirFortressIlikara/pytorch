@@ -437,6 +437,18 @@ if(INTERN_BUILD_ATEN_OPS)
     LIST(APPEND CPU_CAPABILITY_FLAGS "${OPT_FLAG}  ${CXX_ZVECTOR_FLAGS}")
   endif()
 
+  if(CXX_LSX_FOUND AND NOT "$ENV{USE_CPU_VECTORIZATION}" STREQUAL "0")
+    add_compile_definitions("HAVE_LSX_CPU_DEFINITION")
+    LIST(APPEND CPU_CAPABILITY_NAMES "LSX")
+    LIST(APPEND CPU_CAPABILITY_FLAGS "${OPT_FLAG}  ${CXX_LSX_FLAGS}")
+  endif()
+
+  if(CXX_LASX_FOUND AND NOT "$ENV{USE_CPU_VECTORIZATION}" STREQUAL "0")
+    add_compile_definitions("HAVE_LASX_CPU_DEFINITION")
+    LIST(APPEND CPU_CAPABILITY_NAMES "LASX")
+    LIST(APPEND CPU_CAPABILITY_FLAGS "${OPT_FLAG}  ${CXX_LASX_FLAGS}")
+  endif()
+
   if(CXX_SVE256_FOUND AND NOT "$ENV{USE_CPU_VECTORIZATION}" STREQUAL "0")
     add_compile_definitions("HAVE_SVE_CPU_DEFINITION")
     list(APPEND CPU_CAPABILITY_NAMES "SVE256")
@@ -453,6 +465,9 @@ if(INTERN_BUILD_ATEN_OPS)
   foreach(i RANGE ${NUM_CPU_CAPABILITY_NAMES})
     function(process_vec NAME)
       list(GET CPU_CAPABILITY_NAMES ${i} CPU_CAPABILITY)
+      # LG200: the LSX backend now provides the same Vectorized type surface as
+      # the other 128-bit capabilities, so quantized and Lerp kernels are
+      # generated normally below.
       set(NEW_IMPL ${CMAKE_BINARY_DIR}/aten/src/ATen/${NAME}.${CPU_CAPABILITY}.cpp)
       # IMPL is absolute here; make it relative to NEW_IMPL's directory so the
       # generated #include is worktree-independent (ccache/re-cc friendly).
