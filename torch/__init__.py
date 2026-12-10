@@ -3609,6 +3609,11 @@ if _is_device_backend_autoload_enabled():
 
 from torch import _logging
 
+# LG200 is an in-tree backend: torch.lggpu is a real submodule, so importing
+# torch installs the kernel handlers and makes torch.device("lggpu") usable
+# without any out-of-tree extension.
+from torch import lggpu as lggpu
+
 
 # Keep `TORCH_LOGS` initialization after backend autoload so backends can
 # register their log names before `TORCH_LOGS` is parsed and validated.

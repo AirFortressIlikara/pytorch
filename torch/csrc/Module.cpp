@@ -96,6 +96,9 @@
 #include <torch/csrc/monitor/python_init.h>
 #include <torch/csrc/mps/Module.h>
 #include <torch/csrc/mtia/Module.h>
+#ifdef USE_LGGPU
+#include <torch/csrc/lggpu/Module.h>
+#endif
 #include <torch/csrc/multiprocessing/init.h>
 #include <torch/csrc/onnx/init.h>
 #include <torch/csrc/profiler/python/init.h>
@@ -2628,6 +2631,9 @@ PyObject* initModule() {
 #ifdef USE_MPS
   torch::mps::initModule(module);
   THPMPSStream_init(module);
+#endif
+#ifdef USE_LGGPU
+  torch::lggpu::initLggpuBindings(module);
 #endif
 #ifdef USE_XPU
   torch::xpu::initModule(module);
