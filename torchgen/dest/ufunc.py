@@ -544,10 +544,39 @@ AT_DISPATCH_CASE(at::ScalarType::{dtype},
         )
 
     dtype_cases_str = "\n".join(dtype_cases)
+    fast_path = ""
+    if g.functional.func.name.name.base == "add":
+        fast_path = """
+#if defined(CPU_CAPABILITY_LSX)
+  if (iter.common_dtype() == at::ScalarType::Float &&
+      iter.dtype(0) == at::ScalarType::Float &&
+      iter.dtype(1) == at::ScalarType::Float &&
+      iter.dtype(2) == at::ScalarType::Float &&
+      !iter.is_scalar(1) && !iter.is_scalar(2) &&
+      iter.is_contiguous() && !at::in_parallel_region() && iter.numel() > 0 &&
+      !alpha.isSymbolic()) {
+    const float lsx_alpha = alpha.to<float>();
+    if (lsx_alpha == 1.0f || lsx_alpha == -1.0f) {
+      // TensorIterator operand order is (output, input0, input1); see
+      // TensorIteratorBase::build_binary_op and cpu_kernel_vec in Loops.h.
+      auto* out = static_cast<float*>(iter.data_ptr(0));
+      const auto* a = static_cast<const float*>(iter.data_ptr(1));
+      const auto* b = static_cast<const float*>(iter.data_ptr(2));
+      // lsx_ew_f32 declares its pointers __restrict__, so an in-place call
+      // (out == a or out == b) has to stay on the generic loop.
+      if (out != nullptr && a != nullptr && b != nullptr && out != a && out != b) {
+        lsx_ew_f32(lsx_alpha == 1.0f ? 0 : 3, a, b, out, iter.numel());
+        return;
+      }
+    }
+  }
+#endif
+"""
     return f"""
 namespace {{
 
 {stub_sig.kernel_defn()} {{
+  {fast_path}
   AT_DISPATCH_SWITCH(iter.common_dtype(), "{stub_sig.name}",
     {dtype_cases_str}
   );

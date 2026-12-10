@@ -507,6 +507,12 @@ class TORCH_API TensorBase {
     return impl_->is_privateuseone();
   }
 
+  /// Returns if a `Tensor` has LGGPU backend.
+  bool is_lggpu() const {
+    // NB: this is not a native function to avoid dispatching overhead.
+    return impl_->is_lggpu();
+  }
+
   /// Returns if a `Tensor` has sparse backend.
   bool is_sparse() const {
     // NB: this is not a native function to avoid dispatching overhead.

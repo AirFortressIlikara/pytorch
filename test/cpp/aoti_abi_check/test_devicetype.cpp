@@ -26,6 +26,7 @@ TEST(TestDeviceType, TestDeviceType) {
       torch::headeronly::kIPU,
       torch::headeronly::kMTIA,
       torch::headeronly::kPrivateUse1,
+      torch::headeronly::kLGGPU,
   };
   for (int8_t i = 0; i <
        static_cast<int8_t>(torch::headeronly::COMPILE_TIME_MAX_DEVICE_TYPES);

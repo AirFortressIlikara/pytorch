@@ -71,6 +71,7 @@ BACKEND_COMPONENTS = [
     "HPU",
     "VE",
     "Lazy",
+    "LGGPU",
     "Meta",
     "PrivateUse1",
     "PrivateUse2",
@@ -166,6 +167,7 @@ class DispatchKey(Enum):
     HPU = auto()
     VE = auto()
     Lazy = auto()
+    LGGPU = auto()
     Meta = auto()
     PrivateUse1 = auto()
     PrivateUse2 = auto()
@@ -181,6 +183,7 @@ class DispatchKey(Enum):
     QuantizedHPU = auto()
     QuantizedVE = auto()
     QuantizedLazy = auto()
+    QuantizedLGGPU = auto()
     QuantizedMeta = auto()
     QuantizedPrivateUse1 = auto()
     QuantizedPrivateUse2 = auto()
@@ -196,6 +199,7 @@ class DispatchKey(Enum):
     SparseHPU = auto()
     SparseVE = auto()
     SparseLazy = auto()
+    SparseLGGPU = auto()
     SparseMeta = auto()
     SparsePrivateUse1 = auto()
     SparsePrivateUse2 = auto()
@@ -211,6 +215,7 @@ class DispatchKey(Enum):
     SparseCsrHPU = auto()
     SparseCsrVE = auto()
     SparseCsrLazy = auto()
+    SparseCsrLGGPU = auto()
     SparseCsrMeta = auto()
     SparseCsrPrivateUse1 = auto()
     SparseCsrPrivateUse2 = auto()
@@ -226,6 +231,7 @@ class DispatchKey(Enum):
     NestedTensorHPU = auto()
     NestedTensorVE = auto()
     NestedTensorLazy = auto()
+    NestedTensorLGGPU = auto()
     NestedTensorMeta = auto()
     NestedTensorPrivateUse1 = auto()
     NestedTensorPrivateUse2 = auto()
@@ -241,6 +247,7 @@ class DispatchKey(Enum):
     AutogradHPU = auto()
     AutogradVE = auto()
     AutogradLazy = auto()
+    AutogradLGGPU = auto()
     AutogradMeta = auto()
     AutogradPrivateUse1 = auto()
     AutogradPrivateUse2 = auto()
@@ -302,6 +309,11 @@ dispatch_keys = [
     DispatchKey.CUDA,
     DispatchKey.MPS,
     DispatchKey.XPU,
+    DispatchKey.LGGPU,
+    DispatchKey.SparseLGGPU,
+    DispatchKey.SparseCsrLGGPU,
+    DispatchKey.QuantizedLGGPU,
+    DispatchKey.NestedTensorLGGPU,
     DispatchKey.SparseXPU,
     DispatchKey.SparseCsrXPU,
     DispatchKey.SparseCUDA,

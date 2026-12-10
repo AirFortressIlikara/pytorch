@@ -35,6 +35,8 @@ const char* toString(BackendComponent t) {
       return "MTIA";
     case BackendComponent::MAIABit:
       return "MAIA";
+    case BackendComponent::LGGPUBit:
+      return "LGGPUBit";
     case BackendComponent::PrivateUse1Bit:
       return "PrivateUse1Bit";
     case BackendComponent::PrivateUse2Bit:
@@ -339,14 +341,17 @@ c10::DispatchKey parseDispatchKey(const std::string& k) {
       {"NestedTensorHPU", c10::DispatchKey::NestedTensorHPU},
       {"NestedTensorMeta", c10::DispatchKey::NestedTensorMeta},
       {"NestedTensorPrivateUse1", c10::DispatchKey::NestedTensorPrivateUse1},
+      {"NestedTensorLGGPU", c10::DispatchKey::NestedTensorLGGPU},
       {"PrivateUse1", c10::DispatchKey::PrivateUse1},
       {"PrivateUse2", c10::DispatchKey::PrivateUse2},
       {"PrivateUse3", c10::DispatchKey::PrivateUse3},
+      {"LGGPU", c10::DispatchKey::LGGPU},
 
       {"QuantizedCPU", c10::DispatchKey::QuantizedCPU},
       {"QuantizedCUDA", c10::DispatchKey::QuantizedCUDA},
       {"QuantizedXPU", c10::DispatchKey::QuantizedXPU},
       {"QuantizedPrivateUse1", c10::DispatchKey::QuantizedPrivateUse1},
+      {"QuantizedLGGPU", c10::DispatchKey::QuantizedLGGPU},
 
       {"SparseCPU", c10::DispatchKey::SparseCPU},
       {"SparseCUDA", c10::DispatchKey::SparseCUDA},
@@ -357,6 +362,7 @@ c10::DispatchKey parseDispatchKey(const std::string& k) {
       {"SparseVE", c10::DispatchKey::SparseVE},
       {"SparseMeta", c10::DispatchKey::SparseMeta},
       {"SparsePrivateUse1", c10::DispatchKey::SparsePrivateUse1},
+      {"SparseLGGPU", c10::DispatchKey::SparseLGGPU},
 
       {"SparseCsrCPU", c10::DispatchKey::SparseCsrCPU},
       {"SparseCsrCUDA", c10::DispatchKey::SparseCsrCUDA},
@@ -365,6 +371,7 @@ c10::DispatchKey parseDispatchKey(const std::string& k) {
       {"SparseCsrVE", c10::DispatchKey::SparseCsrVE},
       {"SparseCsrMeta", c10::DispatchKey::SparseCsrMeta},
       {"SparseCsrPrivateUse1", c10::DispatchKey::SparseCsrPrivateUse1},
+      {"SparseCsrLGGPU", c10::DispatchKey::SparseCsrLGGPU},
 
       {"AutogradCPU", c10::DispatchKey::AutogradCPU},
       {"AutogradCUDA", c10::DispatchKey::AutogradCUDA},
@@ -378,6 +385,7 @@ c10::DispatchKey parseDispatchKey(const std::string& k) {
       {"AutogradPrivateUse1", c10::DispatchKey::AutogradPrivateUse1},
       {"AutogradPrivateUse2", c10::DispatchKey::AutogradPrivateUse2},
       {"AutogradPrivateUse3", c10::DispatchKey::AutogradPrivateUse3},
+      {"AutogradLGGPU", c10::DispatchKey::AutogradLGGPU},
 
       {"Autograd", c10::DispatchKey::Autograd},
       {"CompositeImplicitAutograd",

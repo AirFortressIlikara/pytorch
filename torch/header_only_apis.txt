@@ -228,6 +228,7 @@ kLazy
 kIPU
 kMTIA
 kPrivateUse1
+kLGGPU
 COMPILE_TIME_MAX_DEVICE_TYPES
 
 # torch/headeronly/core/ScalarType.h
