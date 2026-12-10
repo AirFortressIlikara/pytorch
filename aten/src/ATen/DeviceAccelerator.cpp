@@ -27,6 +27,13 @@ std::optional<c10::DeviceType> getAccelerator(bool checked) {
 
   DETECT_RUNTIME_ACCELERATOR(MTIA)
 
+  // LGGPU hooks are registered by the extension, so unlike the compile-time
+  // backends above this check must not call getLGGPUHooks() before
+  // registration.
+  if (at::isLGGPUHooksRegistered() && at::detail::getLGGPUHooks().isBuilt()) {
+    return kLGGPU;
+  }
+
 #undef DETECT_RUNTIME_ACCELERATOR
 
   // 2. Check compile-time backends
@@ -64,6 +71,7 @@ bool isAccelerator(c10::DeviceType device_type) {
     case at::kMPS:
     case at::kHPU:
     case at::kPrivateUse1:
+    case at::kLGGPU:
       return true;
     default:
       return false;

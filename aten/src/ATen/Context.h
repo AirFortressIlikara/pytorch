@@ -15,6 +15,7 @@
 #include <ATen/detail/HIPHooksInterface.h>
 #include <ATen/detail/HPUHooksInterface.h>
 #include <ATen/detail/IPUHooksInterface.h>
+#include <ATen/detail/LGGPUHooksInterface.h>
 #include <ATen/detail/MAIAHooksInterface.h>
 #include <ATen/detail/MPSHooksInterface.h>
 #include <ATen/detail/MTIAHooksInterface.h>
@@ -101,6 +102,8 @@ class TORCH_API Context {
       return at::detail::getMPSHooks();
     } else if (opt_device_type == at::kPrivateUse1) {
       return at::detail::getPrivateUse1Hooks();
+    } else if (opt_device_type == at::kLGGPU) {
+      return at::detail::getLGGPUHooks();
     } else if (opt_device_type == at::kMTIA) {
       return at::detail::getMTIAHooks();
     } else if (opt_device_type == at::kHIP) {
