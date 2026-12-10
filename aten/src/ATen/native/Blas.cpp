@@ -7,7 +7,7 @@
 #include <ATen/native/mkldnn/Linear.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/GroupedMMUtils.h>
-#if !defined(__s390x__) && !defined(__powerpc__)
+#if !defined(__s390x__) && !defined(__powerpc__) && !defined(__loongarch__)
 #include <cpuinfo.h>
 #endif
 

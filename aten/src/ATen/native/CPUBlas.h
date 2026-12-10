@@ -138,6 +138,55 @@ void gemm(
     int64_t beta,
     int64_t *c, int64_t ldc);
 
+using reduced_cvt_fn = void (*)(
+    at::ScalarType type,
+    bool to_float,
+    int64_t n,
+    const void* src,
+    void* dst);
+
+DECLARE_DISPATCH(reduced_cvt_fn, reduced_cvt_stub)
+
+bool loongarch_conv_prefer_openblas(int64_t m, int64_t n, int64_t k);
+
+void gemm_batched_with_stride(
+    TransposeType transa,
+    TransposeType transb,
+    int64_t batch_size,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const at::BFloat16* a,
+    int64_t lda,
+    int64_t batch_stride_a,
+    const at::BFloat16* b,
+    int64_t ldb,
+    int64_t batch_stride_b,
+    float beta,
+    at::BFloat16* c,
+    int64_t ldc,
+    int64_t batch_stride_c);
+
+void gemm_batched_with_stride(
+    TransposeType transa,
+    TransposeType transb,
+    int64_t batch_size,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const at::Half* a,
+    int64_t lda,
+    int64_t batch_stride_a,
+    const at::Half* b,
+    int64_t ldb,
+    int64_t batch_stride_b,
+    float beta,
+    at::Half* c,
+    int64_t ldc,
+    int64_t batch_stride_c);
+
 template <typename scalar_t>
 void gemm_batched(
     TransposeType transa, TransposeType transb,

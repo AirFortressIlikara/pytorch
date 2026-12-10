@@ -7,8 +7,19 @@
 #include <c10/util/irange.h>
 
 #include <climits>
-#if !defined(__s390x__ ) && !defined(__powerpc__)
+#if !defined(__s390x__) && !defined(__powerpc__) && !defined(__loongarch__)
 #include <cpuinfo.h>
+#endif
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+#include <ATen/Parallel.h>
+#include <ATen/native/DispatchStub.h>
+#include <dlfcn.h>
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <type_traits>
 #endif
 
 #if AT_BUILD_WITH_BLAS()
@@ -144,10 +155,446 @@ CBLAS_TRANSPOSE to_apple_accelerate_transpose(TransposeType trans) {
 }
 #endif
 
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+struct LoongArchOpenBLASApi {
+  using sgemm_fn = void (*)(
+      int,
+      int,
+      int,
+      int,
+      int,
+      int,
+      float,
+      const float*,
+      int,
+      const float*,
+      int,
+      float,
+      float*,
+      int);
+  using dgemm_fn = void (*)(
+      int,
+      int,
+      int,
+      int,
+      int,
+      int,
+      double,
+      const double*,
+      int,
+      const double*,
+      int,
+      double,
+      double*,
+      int);
+  using cgemm_fn = void (*)(
+      int,
+      int,
+      int,
+      int,
+      int,
+      int,
+      const void*,
+      const void*,
+      int,
+      const void*,
+      int,
+      const void*,
+      void*,
+      int);
+  using zgemm_fn = void (*)(
+      int,
+      int,
+      int,
+      int,
+      int,
+      int,
+      const void*,
+      const void*,
+      int,
+      const void*,
+      int,
+      const void*,
+      void*,
+      int);
+  using sgemv_fn = void (*)(
+      int,
+      int,
+      int,
+      int,
+      float,
+      const float*,
+      int,
+      const float*,
+      int,
+      float,
+      float*,
+      int);
+  using dgemv_fn = void (*)(
+      int,
+      int,
+      int,
+      int,
+      double,
+      const double*,
+      int,
+      const double*,
+      int,
+      double,
+      double*,
+      int);
+  using set_threads_fn = void (*)(int);
+  using get_threads_fn = int (*)();
+  using get_config_fn = const char* (*)();
+
+  sgemm_fn sgemm = nullptr;
+  dgemm_fn dgemm = nullptr;
+  cgemm_fn cgemm = nullptr;
+  zgemm_fn zgemm = nullptr;
+  sgemv_fn sgemv = nullptr;
+  dgemv_fn dgemv = nullptr;
+  set_threads_fn set_threads = nullptr;
+  get_threads_fn get_threads = nullptr;
+  bool available = false;
+};
+
+const LoongArchOpenBLASApi& get_loongarch_openblas() {
+  static LoongArchOpenBLASApi api;
+  static std::once_flag once;
+  std::call_once(once, []() {
+    const char* disabled = std::getenv("TORCH_LOONGARCH_DISABLE_OPENBLAS");
+    if (disabled != nullptr && std::strcmp(disabled, "1") == 0) {
+      return;
+    }
+    // Keep OpenBLAS's pthread spin brief so immediately following OpenMP
+    // regions (e.g. FlashAttention/conv2d) do not contend with idle workers.
+    setenv("OPENBLAS_THREAD_TIMEOUT", "12", 0);
+    void* handle = dlopen("libopenblas.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (handle == nullptr) {
+      handle = dlopen("libopenblas.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (handle == nullptr) {
+      return;
+    }
+    auto get_config = reinterpret_cast<LoongArchOpenBLASApi::get_config_fn>(
+        dlsym(handle, "openblas_get_config"));
+    if (get_config != nullptr) {
+      const char* cfg = get_config();
+      if (cfg != nullptr && std::strstr(cfg, "USE_64BITINT") != nullptr) {
+        return;
+      }
+    }
+    api.sgemm = reinterpret_cast<LoongArchOpenBLASApi::sgemm_fn>(
+        dlsym(handle, "cblas_sgemm"));
+    api.dgemm = reinterpret_cast<LoongArchOpenBLASApi::dgemm_fn>(
+        dlsym(handle, "cblas_dgemm"));
+    api.cgemm = reinterpret_cast<LoongArchOpenBLASApi::cgemm_fn>(
+        dlsym(handle, "cblas_cgemm"));
+    api.zgemm = reinterpret_cast<LoongArchOpenBLASApi::zgemm_fn>(
+        dlsym(handle, "cblas_zgemm"));
+    api.sgemv = reinterpret_cast<LoongArchOpenBLASApi::sgemv_fn>(
+        dlsym(handle, "cblas_sgemv"));
+    api.dgemv = reinterpret_cast<LoongArchOpenBLASApi::dgemv_fn>(
+        dlsym(handle, "cblas_dgemv"));
+    api.set_threads = reinterpret_cast<LoongArchOpenBLASApi::set_threads_fn>(
+        dlsym(handle, "openblas_set_num_threads"));
+    api.get_threads = reinterpret_cast<LoongArchOpenBLASApi::get_threads_fn>(
+        dlsym(handle, "openblas_get_num_threads"));
+    api.available =
+        (api.sgemm != nullptr && api.dgemm != nullptr && api.cgemm != nullptr &&
+         api.zgemm != nullptr);
+  });
+  return api;
+}
+
+int to_cblas_trans(TransposeType trans) {
+  switch (trans) {
+    case TransposeType::NoTranspose:
+      return 111; // CblasNoTrans
+    case TransposeType::Transpose:
+      return 112; // CblasTrans
+    case TransposeType::ConjTranspose:
+      return 113; // CblasConjTrans
+  }
+  TORCH_INTERNAL_ASSERT(false, "Invalid transpose type");
+}
+
+bool should_use_loongarch_openblas(int64_t m, int64_t n, int64_t k) {
+  if (at::native::get_cpu_capability() == CPUCapability::DEFAULT) {
+    return false;
+  }
+  if (at::in_parallel_region() || m <= 0 || n <= 0 || k <= 0) {
+    return false;
+  }
+  if (m * n * k < 4096) {
+    return false;
+  }
+  if (!get_loongarch_openblas().available) {
+    return false;
+  }
+  const auto& api = get_loongarch_openblas();
+  if (api.set_threads != nullptr && api.get_threads != nullptr) {
+    const int want = std::max(1, at::get_num_threads());
+    if (api.get_threads() != want) {
+      static std::mutex thread_mu;
+      std::lock_guard<std::mutex> lock(thread_mu);
+      if (api.get_threads() != want) {
+        api.set_threads(want);
+      }
+    }
+  }
+  return true;
+}
+
+template <typename scalar_t, typename GemmFn, typename GemvFn>
+void run_loongarch_real_blas(
+    GemmFn gemm_fn,
+    GemvFn gemv_fn,
+    TransposeType transa,
+    TransposeType transb,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    scalar_t alpha,
+    const scalar_t* a,
+    int64_t lda,
+    const scalar_t* b,
+    int64_t ldb,
+    scalar_t beta,
+    scalar_t* c,
+    int64_t ldc) {
+  constexpr int kColMajor = 102;
+  if (n == 1 && m > 1 && gemv_fn != nullptr && m * k >= 65536) {
+    const int trans_a = to_cblas_trans(transa);
+    const int rows_a =
+        static_cast<int>((transa == TransposeType::NoTranspose) ? m : k);
+    const int cols_a =
+        static_cast<int>((transa == TransposeType::NoTranspose) ? k : m);
+    const int incx =
+        static_cast<int>((transb == TransposeType::NoTranspose) ? 1 : ldb);
+    gemv_fn(
+        kColMajor,
+        trans_a,
+        rows_a,
+        cols_a,
+        alpha,
+        a,
+        static_cast<int>(lda),
+        b,
+        incx,
+        beta,
+        c,
+        1);
+    return;
+  }
+  if (m == 1 && n > 1 && gemv_fn != nullptr && n * k >= 65536) {
+    const int trans_b = (transb == TransposeType::NoTranspose) ? 112 : 111;
+    const int rows_b =
+        static_cast<int>((transb == TransposeType::NoTranspose) ? k : n);
+    const int cols_b =
+        static_cast<int>((transb == TransposeType::NoTranspose) ? n : k);
+    const int incx =
+        static_cast<int>((transa == TransposeType::NoTranspose) ? lda : 1);
+    gemv_fn(
+        kColMajor,
+        trans_b,
+        rows_b,
+        cols_b,
+        alpha,
+        b,
+        static_cast<int>(ldb),
+        a,
+        incx,
+        beta,
+        c,
+        static_cast<int>(ldc));
+    return;
+  }
+  gemm_fn(
+      kColMajor,
+      to_cblas_trans(transa),
+      to_cblas_trans(transb),
+      static_cast<int>(m),
+      static_cast<int>(n),
+      static_cast<int>(k),
+      alpha,
+      a,
+      static_cast<int>(lda),
+      b,
+      static_cast<int>(ldb),
+      beta,
+      c,
+      static_cast<int>(ldc));
+}
+
+template <typename src_t, typename dst_t>
+void run_loongarch_reduced_blas_batch(
+    TransposeType transa,
+    TransposeType transb,
+    int64_t batch_size,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const src_t* a,
+    int64_t lda,
+    int64_t batch_stride_a,
+    const src_t* b,
+    int64_t ldb,
+    int64_t batch_stride_b,
+    float beta,
+    dst_t* c,
+    int64_t ldc,
+    int64_t batch_stride_c) {
+  const auto& api = get_loongarch_openblas();
+  const int64_t rows_a = (transa == TransposeType::NoTranspose) ? m : k;
+  const int64_t cols_a = (transa == TransposeType::NoTranspose) ? k : m;
+  const int64_t rows_b = (transb == TransposeType::NoTranspose) ? k : n;
+  const int64_t cols_b = (transb == TransposeType::NoTranspose) ? n : k;
+  const auto src_dtype = c10::CppTypeToScalarType<src_t>::value;
+
+  auto convert_batched = [&](const auto* src,
+                             int64_t rows,
+                             int64_t cols,
+                             int64_t ld,
+                             int64_t b_stride,
+                             bool to_float,
+                             auto* dst,
+                             bool dst_is_packed) {
+    const int64_t mat_elems = rows * cols;
+    const int64_t n_mats = (b_stride == 0) ? 1 : batch_size;
+    const int64_t total = n_mats * mat_elems;
+    at::parallel_for(0, total, 4096, [&](int64_t start, int64_t end) {
+      int64_t idx = start;
+      int64_t rem = end - start;
+      while (rem > 0) {
+        const int64_t b_idx = idx / mat_elems;
+        const int64_t in_mat = idx % mat_elems;
+        const int64_t col = in_mat / rows;
+        const int64_t row = in_mat % rows;
+        const int64_t take = std::min(rem, rows - row);
+        const int64_t src_off = to_float
+            ? (b_idx * b_stride + col * ld + row)
+            : (b_idx * mat_elems + col * rows + row);
+        const int64_t dst_off = dst_is_packed
+            ? (b_idx * mat_elems + col * rows + row)
+            : (b_idx * b_stride + col * ld + row);
+        reduced_cvt_stub(
+            kCPU, src_dtype, to_float, take, src + src_off, dst + dst_off);
+        idx += take;
+        rem -= take;
+      }
+    });
+  };
+
+  const int64_t a_mats = (batch_stride_a == 0) ? 1 : batch_size;
+  const int64_t b_mats = (batch_stride_b == 0) ? 1 : batch_size;
+  const int64_t mat_a_elems = rows_a * cols_a;
+  const int64_t mat_b_elems = rows_b * cols_b;
+  auto a_f = std::make_unique<float[]>(
+      static_cast<size_t>(a_mats) * static_cast<size_t>(mat_a_elems));
+  auto b_f = std::make_unique<float[]>(
+      static_cast<size_t>(b_mats) * static_cast<size_t>(mat_b_elems));
+  convert_batched(
+      a, rows_a, cols_a, lda, batch_stride_a, true, a_f.get(), true);
+  convert_batched(
+      b, rows_b, cols_b, ldb, batch_stride_b, true, b_f.get(), true);
+
+  constexpr int kColMajor = 102;
+  const int c_transa = to_cblas_trans(transa);
+  const int c_transb = to_cblas_trans(transb);
+  if constexpr (std::is_same_v<dst_t, float>) {
+    for (int64_t batch = 0; batch < batch_size; ++batch) {
+      const float* ab =
+          a_f.get() + ((batch_stride_a == 0) ? 0 : batch * mat_a_elems);
+      const float* bb =
+          b_f.get() + ((batch_stride_b == 0) ? 0 : batch * mat_b_elems);
+      api.sgemm(
+          kColMajor,
+          c_transa,
+          c_transb,
+          static_cast<int>(m),
+          static_cast<int>(n),
+          static_cast<int>(k),
+          alpha,
+          ab,
+          static_cast<int>(rows_a),
+          bb,
+          static_cast<int>(rows_b),
+          beta,
+          c + batch * batch_stride_c,
+          static_cast<int>(ldc));
+    }
+    return;
+  } else {
+    const int64_t mat_c_elems = m * n;
+    auto c_f = std::make_unique<float[]>(
+        static_cast<size_t>(batch_size) * static_cast<size_t>(mat_c_elems));
+    if (beta != 0.0f) {
+      convert_batched(c, m, n, ldc, batch_stride_c, true, c_f.get(), true);
+    }
+    for (int64_t batch = 0; batch < batch_size; ++batch) {
+      const float* ab =
+          a_f.get() + ((batch_stride_a == 0) ? 0 : batch * mat_a_elems);
+      const float* bb =
+          b_f.get() + ((batch_stride_b == 0) ? 0 : batch * mat_b_elems);
+      api.sgemm(
+          kColMajor,
+          c_transa,
+          c_transb,
+          static_cast<int>(m),
+          static_cast<int>(n),
+          static_cast<int>(k),
+          alpha,
+          ab,
+          static_cast<int>(rows_a),
+          bb,
+          static_cast<int>(rows_b),
+          beta,
+          c_f.get() + batch * mat_c_elems,
+          static_cast<int>(m));
+    }
+    convert_batched(c_f.get(), m, n, ldc, batch_stride_c, false, c, false);
+  }
+}
+
+template <typename src_t, typename dst_t>
+void run_loongarch_reduced_blas(
+    TransposeType transa,
+    TransposeType transb,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const src_t* a,
+    int64_t lda,
+    const src_t* b,
+    int64_t ldb,
+    float beta,
+    dst_t* c,
+    int64_t ldc) {
+  run_loongarch_reduced_blas_batch(
+      transa, transb, 1, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0);
+}
+#endif
+
 }  // namespace (anonymous)
 
 DEFINE_DISPATCH(gemm_stub);
 DEFINE_DISPATCH(gemm_no_downcast_stub);
+DEFINE_DISPATCH(reduced_cvt_stub);
+
+bool loongarch_conv_prefer_openblas(int64_t m, int64_t n, int64_t k) {
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+  return m > 1 && n > 1 && m * n * k >= 32768 &&
+      should_use_loongarch_openblas(m, n, k);
+#else
+  (void)m;
+  (void)n;
+  (void)k;
+  return false;
+#endif
+}
 
 void gemm(
     TransposeType transa, TransposeType transb,
@@ -184,6 +631,29 @@ void gemm(
         &beta_,
         c, &ldc_);
     #endif
+    return;
+  }
+#endif
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+  if (should_use_loongarch_openblas(m, n, k) &&
+      use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
+    const auto& api = get_loongarch_openblas();
+    run_loongarch_real_blas(
+        api.dgemm,
+        api.dgemv,
+        transa,
+        transb,
+        m,
+        n,
+        k,
+        alpha,
+        a,
+        lda,
+        b,
+        ldb,
+        beta,
+        c,
+        ldc);
     return;
   }
 #endif
@@ -247,6 +717,29 @@ void gemm(
     return;
   }
 #endif
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+  if (should_use_loongarch_openblas(m, n, k) &&
+      use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
+    const auto& api = get_loongarch_openblas();
+    run_loongarch_real_blas(
+        api.sgemm,
+        api.sgemv,
+        transa,
+        transb,
+        m,
+        n,
+        k,
+        alpha,
+        a,
+        lda,
+        b,
+        ldb,
+        beta,
+        c,
+        ldc);
+    return;
+  }
+#endif
   gemm_stub(
       at::kCPU, at::kFloat,
       transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
@@ -287,6 +780,29 @@ void gemm(
         COMPLEX_DBL_CONST(&beta_),
         COMPLEX_DBL(c), &ldc_);
     #endif
+    return;
+  }
+#endif
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+  if (should_use_loongarch_openblas(m, n, k) &&
+      use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
+    const auto& api = get_loongarch_openblas();
+    constexpr int kColMajor = 102;
+    api.zgemm(
+        kColMajor,
+        to_cblas_trans(transa),
+        to_cblas_trans(transb),
+        static_cast<int>(m),
+        static_cast<int>(n),
+        static_cast<int>(k),
+        &alpha,
+        a,
+        static_cast<int>(lda),
+        b,
+        static_cast<int>(ldb),
+        &beta,
+        c,
+        static_cast<int>(ldc));
     return;
   }
 #endif
@@ -333,6 +849,29 @@ void gemm(
     return;
   }
 #endif
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+  if (should_use_loongarch_openblas(m, n, k) &&
+      use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
+    const auto& api = get_loongarch_openblas();
+    constexpr int kColMajor = 102;
+    api.cgemm(
+        kColMajor,
+        to_cblas_trans(transa),
+        to_cblas_trans(transb),
+        static_cast<int>(m),
+        static_cast<int>(n),
+        static_cast<int>(k),
+        &alpha,
+        a,
+        static_cast<int>(lda),
+        b,
+        static_cast<int>(ldb),
+        &beta,
+        c,
+        static_cast<int>(ldc));
+    return;
+  }
+#endif
   gemm_stub(
       at::kCPU, at::kComplexFloat,
       transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
@@ -352,7 +891,7 @@ void gemm(
    // MKLDNN also supports ARM for bf16, and the bypass is only
    // currently intended for x86/x86_64.
    const bool use_bf16_gemv_trans = false;
-#elif defined(__powerpc__)
+#elif defined(__powerpc__) || defined(__loongarch__)
    const bool use_bf16_gemv_trans = false;
 #else
    const bool bf16_gemv_trans_would_be_faster = cpuinfo_initialize() &&
@@ -393,6 +932,15 @@ void gemm(
       return;
    }
 #endif
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+  if (m > 1 && n > 1 && m * n * k >= 32768 &&
+      should_use_loongarch_openblas(m, n, k) &&
+      use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
+    run_loongarch_reduced_blas(
+        transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    return;
+  }
+#endif
    gemm_stub(
       at::kCPU, at::kBFloat16,
       transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
@@ -412,7 +960,7 @@ void gemm(
    // we should not bother checking for !cpuinfo_has_x86_avx512fp16() here,
    // because "onednn (mkldnn) won't use avx512fp16 to compute gemms by default
    // because the avx512fp16 fma would incur accuracy loss".
-#if defined(__powerpc__)
+#if defined(__powerpc__) || defined(__loongarch__)
    const bool fp16_gemv_trans_would_be_faster = false;
 #else
    const bool fp16_gemv_trans_would_be_faster = cpuinfo_initialize() &&
@@ -453,6 +1001,15 @@ void gemm(
       }
       return;
    }
+#endif
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+  if (m > 1 && n > 1 && m * n * k >= 32768 &&
+      should_use_loongarch_openblas(m, n, k) &&
+      use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
+    run_loongarch_reduced_blas(
+        transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    return;
+  }
 #endif
    gemm_stub(
       at::kCPU, at::kHalf,
@@ -497,6 +1054,15 @@ void gemm(
     return;
   }
 #endif
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+  if (m > 1 && n > 1 && m * n * k >= 32768 &&
+      should_use_loongarch_openblas(m, n, k) &&
+      use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
+    run_loongarch_reduced_blas(
+        transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    return;
+  }
+#endif
   gemm_no_downcast_stub(
       at::kCPU, at::kBFloat16,
       transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
@@ -530,6 +1096,15 @@ void gemm(
   if (use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
     int m_ = m, n_ = n, k_ = k, lda_ = lda, ldb_ = ldb, ldc_ = ldc;
     mkl_gemm_f16f16f32(transa, transb, m_, n_, k_, alpha, a, lda_, b, ldb_, beta, c, ldc_);
+    return;
+  }
+#endif
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+  if (m > 1 && n > 1 && m * n * k >= 32768 &&
+      should_use_loongarch_openblas(m, n, k) &&
+      use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
+    run_loongarch_reduced_blas(
+        transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
     return;
   }
 #endif
@@ -698,10 +1273,185 @@ void gemm_batched_with_stride(
           b, ldb, batch_stride_b, beta, c, ldc, batch_stride_c);
     }
   } else {
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+    if constexpr (
+        std::is_same_v<scalar_t, at::BFloat16> ||
+        std::is_same_v<scalar_t, at::Half>) {
+      internal::normalize_last_dims(transa, transb, m, n, k, &lda, &ldb, &ldc);
+      if (m > 1 && n > 1 && batch_size * m * n * k >= 32768 &&
+          should_use_loongarch_openblas(m, n, k) &&
+          use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
+        run_loongarch_reduced_blas_batch(
+            transa,
+            transb,
+            batch_size,
+            m,
+            n,
+            k,
+            static_cast<float>(alpha),
+            a,
+            lda,
+            batch_stride_a,
+            b,
+            ldb,
+            batch_stride_b,
+            static_cast<float>(beta),
+            c,
+            ldc,
+            batch_stride_c);
+        return;
+      }
+    }
+#endif
     gemm_batched_with_stride_generic(transa, transb, batch_size, m, n, k, alpha,
                                      a, lda, batch_stride_a, b, ldb, batch_stride_b,
                                      beta, c, ldc, batch_stride_c);
   }
+}
+
+namespace {
+template <typename scalar_t>
+void gemm_batched_with_stride_reduced(
+    TransposeType transa,
+    TransposeType transb,
+    int64_t batch_size,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const scalar_t* a,
+    int64_t lda,
+    int64_t batch_stride_a,
+    const scalar_t* b,
+    int64_t ldb,
+    int64_t batch_stride_b,
+    float beta,
+    scalar_t* c,
+    int64_t ldc,
+    int64_t batch_stride_c) {
+  if (batch_size == 1) {
+    gemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    return;
+  }
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+  internal::normalize_last_dims(transa, transb, m, n, k, &lda, &ldb, &ldc);
+  if (m > 1 && n > 1 && batch_size * m * n * k >= 32768 &&
+      should_use_loongarch_openblas(m, n, k) &&
+      use_blas_gemm(transa, transb, m, n, k, lda, ldb, ldc)) {
+    run_loongarch_reduced_blas_batch(
+        transa,
+        transb,
+        batch_size,
+        m,
+        n,
+        k,
+        alpha,
+        a,
+        lda,
+        batch_stride_a,
+        b,
+        ldb,
+        batch_stride_b,
+        beta,
+        c,
+        ldc,
+        batch_stride_c);
+    return;
+  }
+#endif
+  for (const auto batch : c10::irange(batch_size)) {
+    gemm(
+        transa,
+        transb,
+        m,
+        n,
+        k,
+        alpha,
+        a + batch_stride_a * batch,
+        lda,
+        b + batch_stride_b * batch,
+        ldb,
+        beta,
+        c + batch_stride_c * batch,
+        ldc);
+  }
+}
+} // namespace
+
+void gemm_batched_with_stride(
+    TransposeType transa,
+    TransposeType transb,
+    int64_t batch_size,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const at::BFloat16* a,
+    int64_t lda,
+    int64_t batch_stride_a,
+    const at::BFloat16* b,
+    int64_t ldb,
+    int64_t batch_stride_b,
+    float beta,
+    at::BFloat16* c,
+    int64_t ldc,
+    int64_t batch_stride_c) {
+  gemm_batched_with_stride_reduced(
+      transa,
+      transb,
+      batch_size,
+      m,
+      n,
+      k,
+      alpha,
+      a,
+      lda,
+      batch_stride_a,
+      b,
+      ldb,
+      batch_stride_b,
+      beta,
+      c,
+      ldc,
+      batch_stride_c);
+}
+
+void gemm_batched_with_stride(
+    TransposeType transa,
+    TransposeType transb,
+    int64_t batch_size,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const at::Half* a,
+    int64_t lda,
+    int64_t batch_stride_a,
+    const at::Half* b,
+    int64_t ldb,
+    int64_t batch_stride_b,
+    float beta,
+    at::Half* c,
+    int64_t ldc,
+    int64_t batch_stride_c) {
+  gemm_batched_with_stride_reduced(
+      transa,
+      transb,
+      batch_size,
+      m,
+      n,
+      k,
+      alpha,
+      a,
+      lda,
+      batch_stride_a,
+      b,
+      ldb,
+      batch_stride_b,
+      beta,
+      c,
+      ldc,
+      batch_stride_c);
 }
 
 #define INSTANTIATE_BATCHED_GEMM(scalar_t, DType)               \

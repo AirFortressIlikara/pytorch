@@ -1,11 +1,12 @@
 #define TORCH_ASSERT_NO_OPERATORS
 #include <ATen/Dispatch.h>
 #include <ATen/Parallel.h>
+#include <ATen/cpu/vec/vec.h>
 #include <ATen/native/CPUBlas.h>
-#include <ATen/native/cpu/zmath.h>
 #include <ATen/native/cpu/ReducedPrecisionFloatGemvFastPathKernel.h>
-#include <c10/util/irange.h>
+#include <ATen/native/cpu/zmath.h>
 #include <c10/util/Unroll.h>
+#include <c10/util/irange.h>
 
 #if !defined(C10_MOBILE)
 namespace at::native::blas_impl {
@@ -550,6 +551,71 @@ void cpublas_copy_impl(at::ScalarType type, int64_t n, const void *_x, int64_t i
     });
 }
 
+template <typename scalar_t>
+void convert_to_float_vec(const scalar_t* src, float* dst, int64_t n) {
+  using Vecs = at::vec::Vectorized<scalar_t>;
+  using Vecf = at::vec::Vectorized<float>;
+  int64_t i = 0;
+  for (; i <= n - Vecs::size(); i += Vecs::size()) {
+    Vecs data_vec = Vecs::loadu(src + i);
+    auto [d0, d1] = at::vec::convert_to_float<scalar_t>(data_vec);
+    d0.store(dst + i);
+    d1.store(dst + i + Vecf::size());
+  }
+  if (i < n) {
+    const int64_t rem = n - i;
+    Vecs data_vec = Vecs::loadu(src + i, rem);
+    auto [d0, d1] = at::vec::convert_to_float<scalar_t>(data_vec);
+    d0.store(dst + i, rem > Vecf::size() ? Vecf::size() : rem);
+    if (rem > Vecf::size()) {
+      d1.store(dst + i + Vecf::size(), rem - Vecf::size());
+    }
+  }
+}
+
+template <typename scalar_t>
+void convert_from_float_vec(const float* src, scalar_t* dst, int64_t n) {
+  using Vecf = at::vec::Vectorized<float>;
+  int64_t i = 0;
+  for (; i <= n - 2 * Vecf::size(); i += 2 * Vecf::size()) {
+    Vecf d0 = Vecf::loadu(src + i);
+    Vecf d1 = Vecf::loadu(src + i + Vecf::size());
+    auto data_vec = at::vec::convert_from_float<scalar_t>(d0, d1);
+    data_vec.store(dst + i);
+  }
+  if (i < n) {
+    const int64_t rem = n - i;
+    Vecf d0 = Vecf::loadu(src + i, rem > Vecf::size() ? Vecf::size() : rem);
+    Vecf d1 = rem > Vecf::size()
+        ? Vecf::loadu(src + i + Vecf::size(), rem - Vecf::size())
+        : Vecf(0.f);
+    auto data_vec = at::vec::convert_from_float<scalar_t>(d0, d1);
+    data_vec.store(dst + i, rem);
+  }
+}
+
+void cpublas_reduced_cvt_impl(
+    at::ScalarType type,
+    bool to_float,
+    int64_t n,
+    const void* src,
+    void* dst) {
+  auto dispatch_dir = [&](auto scalar_tag) {
+    using scalar_t = decltype(scalar_tag);
+    if (to_float) {
+      convert_to_float_vec<scalar_t>(
+          static_cast<const scalar_t*>(src), static_cast<float*>(dst), n);
+    } else {
+      convert_from_float_vec<scalar_t>(
+          static_cast<const float*>(src), static_cast<scalar_t*>(dst), n);
+    }
+  };
+  if (type == at::kHalf) {
+    dispatch_dir(at::Half{});
+  } else {
+    dispatch_dir(at::BFloat16{});
+  }
+}
 }}  // namespace cpublas::(anonymous)
 
 
@@ -557,5 +623,6 @@ REGISTER_DISPATCH(cpublas::gemm_stub, &cpublas::cpublas_gemm_impl)
 REGISTER_DISPATCH(cpublas::gemm_no_downcast_stub, &cpublas::cpublas_gemm_no_downcast_impl)
 REGISTER_DISPATCH(cpublas::axpy_stub, &cpublas::cpublas_axpy_impl)
 REGISTER_DISPATCH(cpublas::copy_stub, &cpublas::cpublas_copy_impl)
+REGISTER_DISPATCH(cpublas::reduced_cvt_stub, &cpublas::cpublas_reduced_cvt_impl)
 
 }  // namespace at::native
