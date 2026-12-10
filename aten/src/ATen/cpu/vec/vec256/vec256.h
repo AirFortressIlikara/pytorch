@@ -6,9 +6,10 @@
 #include <ATen/cpu/vec/intrinsics.h>
 
 #include <ATen/cpu/vec/vec_base.h>
-#if !(                                                 \
-    defined(__VSX__) || defined(CPU_CAPABILITY_VSX) || \
-    defined(CPU_CAPABILITY_ZVECTOR) || defined(CPU_CAPABILITY_LSX))
+#if !(                                                                \
+    defined(__VSX__) || defined(CPU_CAPABILITY_VSX) ||                \
+    defined(CPU_CAPABILITY_ZVECTOR) || defined(CPU_CAPABILITY_LSX) || \
+    defined(CPU_CAPABILITY_LASX))
 #if defined(CPU_CAPABILITY_SVE256)
 #include <ATen/cpu/vec/sve/vec_common_sve.h>
 #else
@@ -27,6 +28,8 @@
 // clang-format on
 #elif defined(__VSX__) || defined(CPU_CAPABILITY_VSX)
 #include <ATen/cpu/vec/vec256/vsx/vec256_common_vsx.h>
+#elif defined(CPU_CAPABILITY_LASX)
+#include <ATen/cpu/vec/vec256/lasx/vec256_lasx.h>
 #else
 // clang-format off
 #if !defined(CPU_CAPABILITY_LSX)
