@@ -225,10 +225,64 @@ class Vectorized<double> {
     return map(std::erfc);
   }
   Vectorized<double> exp() const {
-    return map(std::exp);
+    return vexpq_f64();
   }
   Vectorized<double> exp2() const {
-    return map(std::exp2);
+    return vexp2q_f64();
+  }
+  inline Vectorized<double> vexpq_f64() const {
+    const __m128d abs_v = (__m128d)__lsx_vbitclri_d((__m128i)values, 63);
+    const __m128i special =
+        (__m128i)((abs_v > lsx_double_splat(708.0)) | (values != values));
+    __at_align__ uint64_t any_special[2];
+    std::memcpy(any_special, &special, sizeof(any_special));
+    if ((any_special[0] | any_special[1]) != 0) {
+      return map(std::exp);
+    }
+    constexpr double inv_ln2 = 1.4426950408889634;
+    constexpr double ln2_hi = 0.6931471803691238;
+    constexpr double ln2_lo = 1.9082149292705877e-10;
+    const __m128d n = __lsx_vfrintrne_d(values * lsx_double_splat(inv_ln2));
+    __m128d r = (__m128d)__lsx_vfnmsub_d(n, lsx_double_splat(ln2_hi), values);
+    r = (__m128d)__lsx_vfnmsub_d(n, lsx_double_splat(ln2_lo), r);
+    return vexpq_f64_poly(n, r);
+  }
+  inline Vectorized<double> vexp2q_f64() const {
+    const __m128d abs_v = (__m128d)__lsx_vbitclri_d((__m128i)values, 63);
+    const __m128i special =
+        (__m128i)((abs_v > lsx_double_splat(1020.0)) | (values != values));
+    __at_align__ uint64_t any_special[2];
+    std::memcpy(any_special, &special, sizeof(any_special));
+    if ((any_special[0] | any_special[1]) != 0) {
+      return map(std::exp2);
+    }
+    return vexp2q_f64_raw();
+  }
+  inline Vectorized<double> vexp2q_f64_raw() const {
+    const __m128d n = __lsx_vfrintrne_d(values);
+    const __m128d r = (values - n) * lsx_double_splat(0.6931471805599453);
+    return vexpq_f64_poly(n, r);
+  }
+  static inline Vectorized<double> vexpq_f64_poly(__m128d n, __m128d r) {
+    const __m128i e = __lsx_vslli_d(__lsx_vftintrz_l_d(n), 52);
+    const __m128d scale =
+        (__m128d)__lsx_vadd_d(e, __lsx_vreplgr2vr_d(0x3ff0000000000000LL));
+    __m128d p = (__m128d)__lsx_vfmadd_d(
+        r,
+        lsx_double_splat(1.0 / 6227020800.0),
+        lsx_double_splat(1.0 / 479001600.0));
+    p = (__m128d)__lsx_vfmadd_d(r, p, lsx_double_splat(1.0 / 39916800.0));
+    p = (__m128d)__lsx_vfmadd_d(r, p, lsx_double_splat(1.0 / 3628800.0));
+    p = (__m128d)__lsx_vfmadd_d(r, p, lsx_double_splat(1.0 / 362880.0));
+    p = (__m128d)__lsx_vfmadd_d(r, p, lsx_double_splat(1.0 / 40320.0));
+    p = (__m128d)__lsx_vfmadd_d(r, p, lsx_double_splat(1.0 / 5040.0));
+    p = (__m128d)__lsx_vfmadd_d(r, p, lsx_double_splat(1.0 / 720.0));
+    p = (__m128d)__lsx_vfmadd_d(r, p, lsx_double_splat(1.0 / 120.0));
+    p = (__m128d)__lsx_vfmadd_d(r, p, lsx_double_splat(1.0 / 24.0));
+    p = (__m128d)__lsx_vfmadd_d(r, p, lsx_double_splat(1.0 / 6.0));
+    p = (__m128d)__lsx_vfmadd_d(r, p, lsx_double_splat(0.5));
+    const __m128d poly = (__m128d)__lsx_vfmadd_d(r * r, p, r);
+    return Vectorized<double>((__m128d)__lsx_vfmadd_d(poly, scale, scale));
   }
   Vectorized<double> expm1() const {
     return map(std::expm1);
@@ -246,10 +300,62 @@ class Vectorized<double> {
     return map2(b, std::nextafter);
   }
   Vectorized<double> log() const {
-    return map(std::log);
+    return vlogq_f64<false>();
   }
   Vectorized<double> log2() const {
-    return map(std::log2);
+    return vlogq_f64<true>();
+  }
+  template <bool is_log2>
+  inline Vectorized<double> vlogq_f64() const {
+    const __m128i special =
+        (__m128i)((values < lsx_double_splat(0x1p-1022)) |
+                  (values > lsx_double_splat(0x1.fffffffffffffp+1023)) |
+                  (values != values));
+    __at_align__ uint64_t any_special[2];
+    std::memcpy(any_special, &special, sizeof(any_special));
+    if ((any_special[0] | any_special[1]) != 0) {
+      return is_log2 ? map(std::log2) : map(std::log);
+    }
+    return vlogq_f64_raw<is_log2>();
+  }
+  template <bool is_log2>
+  inline Vectorized<double> vlogq_f64_raw() const {
+    const __m128i mant_mask = __lsx_vreplgr2vr_d(0x000fffffffffffffLL);
+    const __m128i one_bits = __lsx_vreplgr2vr_d(0x3ff0000000000000LL);
+    __m128d m = (__m128d)__lsx_vor_v(
+        __lsx_vand_v((__m128i)values, mant_mask), one_bits);
+    __m128d k = __lsx_vffint_d_l(__lsx_vsub_d(
+        __lsx_vsrli_d((__m128i)values, 52), __lsx_vreplgr2vr_d(1023)));
+    const __m128i gt_sqrt2 =
+        (__m128i)(m > lsx_double_splat(1.4142135623730951));
+    m = lsx_double_bitsel(m, m * lsx_double_splat(0.5), gt_sqrt2);
+    k = lsx_double_bitsel(k, k + lsx_double_splat(1.0), gt_sqrt2);
+
+    const __m128d one = lsx_double_splat(1.0);
+    const __m128d f = (m - one) / (m + one);
+    const __m128d u = f * f;
+    __m128d p = (__m128d)__lsx_vfmadd_d(
+        u, lsx_double_splat(1.0 / 19.0), lsx_double_splat(1.0 / 17.0));
+    p = (__m128d)__lsx_vfmadd_d(u, p, lsx_double_splat(1.0 / 15.0));
+    p = (__m128d)__lsx_vfmadd_d(u, p, lsx_double_splat(1.0 / 13.0));
+    p = (__m128d)__lsx_vfmadd_d(u, p, lsx_double_splat(1.0 / 11.0));
+    p = (__m128d)__lsx_vfmadd_d(u, p, lsx_double_splat(1.0 / 9.0));
+    p = (__m128d)__lsx_vfmadd_d(u, p, lsx_double_splat(1.0 / 7.0));
+    p = (__m128d)__lsx_vfmadd_d(u, p, lsx_double_splat(1.0 / 5.0));
+    p = (__m128d)__lsx_vfmadd_d(u, p, lsx_double_splat(1.0 / 3.0));
+    const __m128d two_f = f + f;
+    const __m128d log_m = (__m128d)__lsx_vfmadd_d(u * p, two_f, two_f);
+    if constexpr (is_log2) {
+      return Vectorized<double>((__m128d)__lsx_vfmadd_d(
+          log_m, lsx_double_splat(1.4426950408889634), k));
+    } else {
+      constexpr double ln2_hi = 0.6931471803691238;
+      constexpr double ln2_lo = 1.9082149292705877e-10;
+      const __m128d lo =
+          (__m128d)__lsx_vfmadd_d(k, lsx_double_splat(ln2_lo), log_m);
+      return Vectorized<double>(
+          (__m128d)__lsx_vfmadd_d(k, lsx_double_splat(ln2_hi), lo));
+    }
   }
   Vectorized<double> log10() const {
     return map(std::log10);
