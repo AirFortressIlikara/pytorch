@@ -64,6 +64,8 @@ enum class CPUCapability {
   VSX = 1,
 #elif defined(HAVE_ZVECTOR_CPU_DEFINITION)
   ZVECTOR = 1,
+#elif defined(HAVE_LSX_CPU_DEFINITION)
+  LSX = 1,
 #elif defined(HAVE_SVE_CPU_DEFINITION)
   SVE256 = 1,
   SVE128 = 2,
@@ -116,6 +118,10 @@ struct TORCH_API DispatchStubImpl {
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
       , void *ZVECTOR
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+      ,
+      void* LSX
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
       , void *SVE128
       , void *SVE256
@@ -138,6 +144,10 @@ struct TORCH_API DispatchStubImpl {
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
     , void *ZVECTOR
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+      ,
+      void* LSX
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
     , void *SVE128
     , void *SVE256
@@ -159,6 +169,10 @@ struct TORCH_API DispatchStubImpl {
 #endif
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
       , void *ZVECTOR
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+      ,
+      void* LSX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
       , void *SVE128
@@ -184,6 +198,10 @@ struct TORCH_API DispatchStubImpl {
 #endif
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
     , void *ZVECTOR
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+      ,
+      void* LSX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
     , void *SVE128
@@ -251,6 +269,10 @@ private:
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
       , reinterpret_cast<void*>(ZVECTOR)
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+            ,
+        reinterpret_cast<void*>(LSX)
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
       , reinterpret_cast<void*>(SVE128)
       , reinterpret_cast<void*>(SVE256)
@@ -311,6 +333,10 @@ public:
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
       , reinterpret_cast<void*>(ZVECTOR)
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+            ,
+        reinterpret_cast<void*>(LSX)
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
       , reinterpret_cast<void*>(SVE128)
       , reinterpret_cast<void*>(SVE256)
@@ -334,6 +360,9 @@ public:
 #endif
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
   static TORCH_API FnPtr ZVECTOR;
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+  static TORCH_API FnPtr LSX;
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
   static TORCH_API FnPtr SVE128;
@@ -440,6 +469,12 @@ struct RegisterPRIVATEUSE1Dispatch {
 #define REGISTER_ZVECTOR_DISPATCH(name, fn)
 #endif
 
+#ifdef HAVE_LSX_CPU_DEFINITION
+#define REGISTER_LSX_DISPATCH(name, fn) REGISTER_ARCH_DISPATCH(name, LSX, fn)
+#else
+#define REGISTER_LSX_DISPATCH(name, fn)
+#endif
+
 #ifdef HAVE_SVE_CPU_DEFINITION
 #define REGISTER_SVE128_DISPATCH(name, fn) REGISTER_ARCH_DISPATCH(name, SVE128, fn)
 #define REGISTER_SVE256_DISPATCH(name, fn) REGISTER_ARCH_DISPATCH(name, SVE256, fn)
@@ -449,14 +484,16 @@ struct RegisterPRIVATEUSE1Dispatch {
 #endif
 
 // Macro to register the same kernel for all CPU arch types. This is useful
-// if a kernel does not benefit from being recompiled across different arch types.
-#define REGISTER_ALL_CPU_DISPATCH(name, fn)                                    \
-  REGISTER_ARCH_DISPATCH(name, DEFAULT, fn)                                    \
-  REGISTER_AVX512_DISPATCH(name, fn)                                           \
-  REGISTER_AVX2_DISPATCH(name, fn)                                             \
-  REGISTER_VSX_DISPATCH(name, fn)                                              \
-  REGISTER_ZVECTOR_DISPATCH(name, fn)                                          \
-  REGISTER_SVE128_DISPATCH(name, fn)                                           \
+// if a kernel does not benefit from being recompiled across different arch
+// types.
+#define REGISTER_ALL_CPU_DISPATCH(name, fn) \
+  REGISTER_ARCH_DISPATCH(name, DEFAULT, fn) \
+  REGISTER_AVX512_DISPATCH(name, fn)        \
+  REGISTER_AVX2_DISPATCH(name, fn)          \
+  REGISTER_VSX_DISPATCH(name, fn)           \
+  REGISTER_ZVECTOR_DISPATCH(name, fn)       \
+  REGISTER_LSX_DISPATCH(name, fn)           \
+  REGISTER_SVE128_DISPATCH(name, fn)        \
   REGISTER_SVE256_DISPATCH(name, fn)
 
 #define REGISTER_NO_CPU_DISPATCH(name)                                         \

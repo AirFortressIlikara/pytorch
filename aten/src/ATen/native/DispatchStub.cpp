@@ -5,13 +5,16 @@
 #include <c10/util/Exception.h>
 #include <c10/util/env.h>
 
-#if !defined(__s390x__) && !defined(__powerpc__)
+#if !defined(__s390x__) && !defined(__powerpc__) && !defined(__loongarch__)
 #include <cpuinfo.h>
 #endif
 #include <algorithm>
 
-#ifdef HAVE_ZVECTOR_CPU_DEFINITION
+#if defined(HAVE_ZVECTOR_CPU_DEFINITION) || defined(HAVE_LSX_CPU_DEFINITION)
 #include <sys/auxv.h>
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+#include <asm/hwcap.h>
 #endif
 
 namespace at::native {
@@ -20,6 +23,12 @@ namespace at::native {
 static inline bool cpu_has_vxe()
 {
   return (getauxval(AT_HWCAP) & HWCAP_S390_VXE);
+}
+#endif
+
+#ifdef HAVE_LSX_CPU_DEFINITION
+static inline bool cpu_has_lsx() {
+  return (getauxval(AT_HWCAP) & HWCAP_LOONGARCH_LSX) != 0;
 }
 #endif
 
@@ -33,6 +42,10 @@ static CPUCapability compute_cpu_capability() {
 #elif defined(HAVE_ZVECTOR_CPU_DEFINITION)
     if (envar == "zvector") {
       return CPUCapability::ZVECTOR;
+    }
+#elif defined(HAVE_LSX_CPU_DEFINITION)
+    if (envar == "lsx") {
+      return CPUCapability::LSX;
     }
 #elif defined(HAVE_SVE_CPU_DEFINITION)
     int sve_vl = cpuinfo_initialize() ? cpuinfo_get_max_arm_sve_length() : -1;
@@ -80,7 +93,8 @@ static CPUCapability compute_cpu_capability() {
     TORCH_WARN("ignoring invalid value for ATEN_CPU_CAPABILITY: ", envar.value());
   }
 
-#if !defined(__powerpc__) && !defined(__s390x__) && !defined(HAVE_SVE_CPU_DEFINITION)
+#if !defined(__powerpc__) && !defined(__s390x__) && !defined(__loongarch__) && \
+    !defined(HAVE_SVE_CPU_DEFINITION)
   if (cpuinfo_initialize()) {
 #if defined(HAVE_AVX512_CPU_DEFINITION)
     // GCC supports some AVX512 intrinsics such as _mm512_set_epi16 only in
@@ -116,6 +130,11 @@ static CPUCapability compute_cpu_capability() {
       return CPUCapability::SVE128;
   }
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+  if (cpu_has_lsx()) {
+    return CPUCapability::LSX;
+  }
+#endif
 #ifdef HAVE_VSX_CPU_DEFINITION
   return CPUCapability::VSX;
 #else
@@ -142,6 +161,10 @@ DispatchResult DispatchStubImpl::try_get_call_ptr(
 #endif
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
   , void *ZVECTOR
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+    ,
+    void* LSX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
   , void *SVE128
@@ -181,6 +204,10 @@ DispatchResult DispatchStubImpl::try_get_call_ptr(
 #endif
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
           , ZVECTOR
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+            ,
+            LSX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
           , SVE128
@@ -237,6 +264,10 @@ void* DispatchStubImpl::get_call_ptr(
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
   , void *ZVECTOR
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+    ,
+    void* LSX
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
   , void *SVE128
   , void *SVE256
@@ -261,6 +292,10 @@ void* DispatchStubImpl::get_call_ptr(
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
       ,
       ZVECTOR
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+      ,
+      LSX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
       ,
@@ -298,6 +333,10 @@ DispatchResult DispatchStubImpl::try_choose_cpu_impl(
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
     , void *ZVECTOR
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+    ,
+    void* LSX
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
     , void *SVE128
     , void *SVE256
@@ -334,6 +373,15 @@ DispatchResult DispatchStubImpl::try_choose_cpu_impl(
     return ZVECTOR != nullptr ? DispatchResult(ZVECTOR) : ErrorType::MissingDeviceKernel;
   }
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+  if (capability >= static_cast<int>(CPUCapability::LSX)) {
+    if (!LSX) [[unlikely]] {
+      return DEFAULT != nullptr ? DispatchResult(DEFAULT)
+                                : ErrorType::MissingDeviceKernel;
+    }
+    return DispatchResult(LSX);
+  }
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
   if (capability == static_cast<int>(CPUCapability::SVE128)) {
     if (!SVE128) [[unlikely]] {
@@ -364,6 +412,10 @@ void* DispatchStubImpl::choose_cpu_impl(
 #endif
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
   , void *ZVECTOR
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+    ,
+    void* LSX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
   , void *SVE128
@@ -402,6 +454,15 @@ void* DispatchStubImpl::choose_cpu_impl(
   if (capability >= static_cast<int>(CPUCapability::ZVECTOR)) {
     TORCH_INTERNAL_ASSERT(ZVECTOR, "DispatchStub: missing ZVECTOR kernel");
     return ZVECTOR;
+  }
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+  if (capability >= static_cast<int>(CPUCapability::LSX)) {
+    if (!LSX) [[unlikely]] {
+      TORCH_INTERNAL_ASSERT(DEFAULT, "DispatchStub: missing default kernel");
+      return DEFAULT;
+    }
+    return LSX;
   }
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION

@@ -8,6 +8,11 @@
 #include <ATen/Dispatch.h>
 #include <c10/core/Scalar.h>
 
+#if defined(CPU_CAPABILITY_LSX)
+#include <ATen/Parallel.h>
+#include <ATen/native/cpu/LsxOps.h>
+#endif
+
 namespace at {
 namespace native {
 ${native_definitions}
