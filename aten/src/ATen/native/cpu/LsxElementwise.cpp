@@ -11,6 +11,9 @@
 #include <ATen/ATen.h>
 #include <ATen/native/cpu/LsxOps.h>
 #include <ATen/native/cpu/LsxVec.h>
+#if defined(__loongarch_asx)
+#include <lasxintrin.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -278,4 +281,92 @@ void lsx_ew_strided2d_f32(
 }
 
 } // namespace at::native
-#endif // defined(CPU_CAPABILITY_LSX)
+#elif defined(CPU_CAPABILITY_LASX)
+namespace at::native {
+
+void lasx_upsample_nearest2d_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int64_t N,
+    int64_t C,
+    int64_t IH,
+    int64_t IW,
+    int64_t OH,
+    int64_t OW) {
+  const int64_t NC = N * C;
+  const int64_t in_plane = IH * IW;
+  const int64_t out_plane = OH * OW;
+  if (OH == IH && OW == IW) {
+    if (src != dst) {
+      std::memcpy(dst, src, static_cast<size_t>(NC * in_plane) * sizeof(float));
+    }
+    return;
+  }
+  if (OH == 2 * IH && OW == 2 * IW) {
+    const int64_t iw8 = IW & ~7ll;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (NC >= 4 && out_plane >= 256)
+#endif
+    for (int64_t nc = 0; nc < NC; ++nc) {
+      const float* sp = src + nc * in_plane;
+      float* dp = dst + nc * out_plane;
+      for (int64_t ih = 0; ih < IH; ++ih) {
+        const float* srow = sp + ih * IW;
+        float* d0 = dp + (2 * ih) * OW;
+        float* d1 = dp + (2 * ih + 1) * OW;
+        int64_t iw = 0;
+        for (; iw < iw8; iw += 8) {
+          const __m256i v = __lasx_xvld(srow + iw, 0);
+          const __m256i lo = __lasx_xvilvl_w(v, v);
+          const __m256i hi = __lasx_xvilvh_w(v, v);
+          const __m256i out0 = __lasx_xvpermi_q(hi, lo, 0x20);
+          const __m256i out1 = __lasx_xvpermi_q(hi, lo, 0x31);
+          __lasx_xvst(out0, d0 + iw * 2, 0);
+          __lasx_xvst(out1, d0 + iw * 2, 32);
+          __lasx_xvst(out0, d1 + iw * 2, 0);
+          __lasx_xvst(out1, d1 + iw * 2, 32);
+        }
+        for (; iw < IW; ++iw) {
+          const float v = srow[iw];
+          d0[iw * 2] = v;
+          d0[iw * 2 + 1] = v;
+          d1[iw * 2] = v;
+          d1[iw * 2 + 1] = v;
+        }
+      }
+    }
+    return;
+  }
+  std::vector<int64_t> ix_map(static_cast<size_t>(OW));
+  for (int64_t ow = 0; ow < OW; ++ow) {
+    ix_map[static_cast<size_t>(ow)] = std::min(IW - 1, (ow * IW) / OW);
+  }
+#ifdef _OPENMP
+#pragma omp parallel if (NC >= 4 && out_plane >= 256)
+#endif
+  {
+    std::vector<float> out_row(static_cast<size_t>(OW));
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+    for (int64_t nc = 0; nc < NC; ++nc) {
+      const float* sp = src + nc * in_plane;
+      float* dp = dst + nc * out_plane;
+      for (int64_t oh = 0; oh < OH; ++oh) {
+        const int64_t iy = std::min(IH - 1, (oh * IH) / OH);
+        const float* srow = sp + iy * IW;
+        for (int64_t ow = 0; ow < OW; ++ow) {
+          out_row[static_cast<size_t>(ow)] =
+              srow[ix_map[static_cast<size_t>(ow)]];
+        }
+        std::memcpy(
+            dp + oh * OW,
+            out_row.data(),
+            static_cast<size_t>(OW) * sizeof(float));
+      }
+    }
+  }
+}
+
+} // namespace at::native
+#endif // defined(CPU_CAPABILITY_LSX) || defined(CPU_CAPABILITY_LASX)

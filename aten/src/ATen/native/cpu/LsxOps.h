@@ -210,6 +210,16 @@ TORCH_API void lsx_upsample_nearest2d_f32(
     int64_t OH,
     int64_t OW);
 
+TORCH_API void lasx_upsample_nearest2d_f32(
+    const float* src,
+    float* dst,
+    int64_t N,
+    int64_t C,
+    int64_t IH,
+    int64_t IW,
+    int64_t OH,
+    int64_t OW);
+
 // Full sum of the buffer. Used as the int8 GEMV's activation-scale probe,
 // which is why it is a plain float return instead of an out pointer.
 TORCH_API float lsx_sum_f32(const float* x, int64_t n);
