@@ -1699,19 +1699,30 @@ static void baddbmm_with_gemm_(const Tensor &result, const Tensor &mat1, const T
   const int64_t ldb = mat1_strides[transpose_b ? 2 : 1];
   const int64_t ldc = result_strides[1];
 
-  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(result.scalar_type(), "baddbmm_with_gemm", [&] {
-    using opmath_t = at::opmath_type<scalar_t>;
-    const auto alpha = alpha_.to<opmath_t>();
-    const auto beta = beta_.to<opmath_t>();
-    at::native::cpublas::gemm_batched_with_stride(
-        transpose_a ? TransposeType::Transpose : TransposeType::NoTranspose,
-        transpose_b ? TransposeType::Transpose : TransposeType::NoTranspose,
-        batch_size, m, n, k, alpha,
-        mat2.const_data_ptr<scalar_t>(), lda, mat2_strides[0],
-        mat1.const_data_ptr<scalar_t>(), ldb, mat1_strides[0],
-        beta,
-        result.data_ptr<scalar_t>(), ldc, result_strides[0]);
-  });
+  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(
+      kBFloat16, kHalf, result.scalar_type(), "baddbmm_with_gemm", [&] {
+        using opmath_t = at::opmath_type<scalar_t>;
+        const auto alpha = alpha_.to<opmath_t>();
+        const auto beta = beta_.to<opmath_t>();
+        at::native::cpublas::gemm_batched_with_stride(
+            transpose_a ? TransposeType::Transpose : TransposeType::NoTranspose,
+            transpose_b ? TransposeType::Transpose : TransposeType::NoTranspose,
+            batch_size,
+            m,
+            n,
+            k,
+            alpha,
+            mat2.const_data_ptr<scalar_t>(),
+            lda,
+            mat2_strides[0],
+            mat1.const_data_ptr<scalar_t>(),
+            ldb,
+            mat1_strides[0],
+            beta,
+            result.data_ptr<scalar_t>(),
+            ldc,
+            result_strides[0]);
+      });
 }
 
 // This tries to apply some optimizations to bmm/baddbmm:
@@ -1803,14 +1814,23 @@ static inline void bmm_out_or_baddbmm_(const Tensor& self_or_result_, const Tens
           baddbmm_cpu_kernel<scalar_t, false>(self_or_result, batch1, batch2, beta, alpha);
         });
     }
-  } else if (at::hasMKL() && ((
-            self_or_result.scalar_type() != kBFloat16 &&
-            self_or_result.scalar_type() != kHalf &&
-            at::native::is_floating_point(self_or_result)) ||
-            at::native::is_complex(self_or_result))
-            && batch_items_contiguous_or_transposed(batch1)
-            && batch_items_contiguous_or_transposed(batch2)
-            && self_or_result.is_contiguous()) {
+  } else if (
+      ((at::hasMKL() &&
+        ((self_or_result.scalar_type() != kBFloat16 &&
+          self_or_result.scalar_type() != kHalf &&
+          at::native::is_floating_point(self_or_result)) ||
+         at::native::is_complex(self_or_result)))
+#if !AT_BUILD_WITH_BLAS() && defined(__linux__) && defined(__loongarch__)
+       || (at::native::get_cpu_capability() != CPUCapability::DEFAULT &&
+           res_rows > 1 && res_cols > 1 &&
+           bs * res_rows * res_cols * contraction_size >= 32768 &&
+           (self_or_result.scalar_type() == kHalf ||
+            self_or_result.scalar_type() == kBFloat16))
+#endif
+           ) &&
+      batch_items_contiguous_or_transposed(batch1) &&
+      batch_items_contiguous_or_transposed(batch2) &&
+      self_or_result.is_contiguous()) {
     baddbmm_with_gemm_(self_or_result, batch1, batch2, beta, alpha);
   } else { // split along batch dimension
 #ifdef C10_MOBILE

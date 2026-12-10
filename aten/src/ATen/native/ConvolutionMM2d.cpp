@@ -411,7 +411,14 @@ void slow_conv2d_backward_out_cpu_template(
     auto grad_input_a = grad_input.accessor<scalar_t, 4>();
     auto weight_a = weight.accessor<const scalar_t, 2>();
 
-    at::parallel_for(0, batch_size, 0, [&](int64_t start, int64_t end) {
+    const int64_t m_gemm = use_channels_last
+        ? weight.size(1)
+        : (grad_output.size(1) * grad_output.size(2));
+    const int64_t n_gemm = use_channels_last
+        ? (grad_output.size(1) * grad_output.size(2))
+        : weight.size(1);
+    const int64_t k_gemm = weight.size(0);
+    auto run_bwd_range = [&](int64_t start, int64_t end) {
       auto fgrad_input = std::make_unique<scalar_t[]>(fgrad_input_size);
       for (const auto t : c10::irange(start, end)) {
         auto grad_input_t = grad_input_a[t];
@@ -429,7 +436,13 @@ void slow_conv2d_backward_out_cpu_template(
             pad_width,
             use_channels_last);
       }
-    });
+    };
+    if (at::native::cpublas::loongarch_conv_prefer_openblas(
+            m_gemm, n_gemm, k_gemm)) {
+      run_bwd_range(0, batch_size);
+    } else {
+      at::parallel_for(0, batch_size, 0, run_bwd_range);
+    }
   });
 }
 
@@ -600,7 +613,12 @@ Tensor& slow_conv2d_forward_out_cpu(
     auto finput_a = finput.accessor<scalar_t, 3>();
     auto weight_2d_a = weight_2d.accessor<const scalar_t, 2>();
 
-    at::parallel_for(0, batch_size, 0, [&](int64_t start, int64_t end) {
+    const int64_t m_gemm =
+        use_channels_last ? n_output_plane : (output_height * output_width);
+    const int64_t n_gemm =
+        use_channels_last ? (output_height * output_width) : n_output_plane;
+    const int64_t k_gemm = n_input_plane * kernel_height * kernel_width;
+    auto run_fwd_range = [&](int64_t start, int64_t end) {
       for (const auto t : c10::irange(start, end)) {
         auto input_t = input_a[t];
         auto output_t = output_a[t];
@@ -625,7 +643,13 @@ Tensor& slow_conv2d_forward_out_cpu(
             output_width,
             use_channels_last);
       }
-    });
+    };
+    if (at::native::cpublas::loongarch_conv_prefer_openblas(
+            m_gemm, n_gemm, k_gemm)) {
+      run_fwd_range(0, batch_size);
+    } else {
+      at::parallel_for(0, batch_size, 0, run_fwd_range);
+    }
   });
 
   return output;
