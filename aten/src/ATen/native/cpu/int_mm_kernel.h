@@ -10,6 +10,19 @@ using int4pack_mm_fn =
     void (*)(const Tensor&, const Tensor&, const Tensor&, int, const Tensor&);
 using int8pack_mm_fn =
     void (*)(const Tensor&, const Tensor&, const Tensor&, const Tensor&);
+using int8_mm_fn = void (*)(
+    bool,
+    int64_t,
+    int64_t,
+    int64_t,
+    const void*,
+    int64_t,
+    int64_t,
+    const int8_t*,
+    int64_t,
+    int64_t,
+    int32_t*,
+    int64_t);
 using dyn_quant_pack_4bit_weight_fn = void (*)(
     Tensor&,
     const Tensor&,
@@ -30,6 +43,7 @@ using dyn_quant_matmul_4bit_fn = void (*)(
 DECLARE_DISPATCH(weight_to_int4pack_fn, weight_to_int4pack_stub)
 DECLARE_DISPATCH(int4pack_mm_fn, int4pack_mm_stub)
 DECLARE_DISPATCH(int8pack_mm_fn, int8pack_mm_stub)
+DECLARE_DISPATCH(int8_mm_fn, int8_mm_stub)
 DECLARE_DISPATCH(
     dyn_quant_pack_4bit_weight_fn,
     dyn_quant_pack_4bit_weight_stub)

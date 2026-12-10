@@ -3637,6 +3637,7 @@ Tensor kron(const Tensor& self, const Tensor& other) {
 DEFINE_DISPATCH(weight_to_int4pack_stub);
 DEFINE_DISPATCH(int4pack_mm_stub);
 DEFINE_DISPATCH(int8pack_mm_stub);
+DEFINE_DISPATCH(int8_mm_stub);
 DEFINE_DISPATCH(dyn_quant_pack_4bit_weight_stub);
 DEFINE_DISPATCH(dyn_quant_matmul_4bit_stub);
 
@@ -3833,36 +3834,20 @@ Tensor& _int_mm_out_cpu(const Tensor& self, const Tensor& mat2, Tensor& result) 
     }
   }
   if (!dispatched) {
-    auto b = reinterpret_cast<int8_t*>(mat2.data_ptr());
-    auto c = reinterpret_cast<int32_t*>(result.data_ptr());
-    const int64_t m = result.size(0);
-    const int64_t n = result.size(1);
-    const int64_t k = self.size(1);
-    const int64_t lda_0 = self.strides()[0];
-    const int64_t lda_1 = self.strides()[1];
-    const int64_t ldb_0 = mat2.strides()[0];
-    const int64_t ldb_1 = mat2.strides()[1];
-    const int64_t ldc = result.strides()[0];
-    #define COMPUTE_WITH_A_TYPE(a_type)                             \
-    auto a = reinterpret_cast<a_type*>(self.data_ptr());            \
-    at::parallel_for(0, m * n, 1, [&](int64_t start, int64_t end) { \
-      for (const auto i : c10::irange(start, end)) {                \
-        auto row = i / n;                                           \
-        auto col = i % n;                                           \
-        c[row * ldc + col] = 0;                                     \
-        for (const auto k : c10::irange(k)) {                       \
-          c[row * ldc + col] = c[row * ldc + col] +                 \
-              static_cast<int32_t>(a[row * lda_0 + k * lda_1]) *    \
-                  static_cast<int32_t>(b[k * ldb_0 + col * ldb_1]); \
-        }                                                           \
-      }                                                             \
-    });
-
-    if (self.scalar_type() == at::kByte) {
-      COMPUTE_WITH_A_TYPE(uint8_t);
-    } else {
-      COMPUTE_WITH_A_TYPE(int8_t);
-    }
+    int8_mm_stub(
+        kCPU,
+        self.scalar_type() == at::kByte,
+        result.size(0),
+        result.size(1),
+        self.size(1),
+        self.data_ptr(),
+        self.strides()[0],
+        self.strides()[1],
+        reinterpret_cast<const int8_t*>(mat2.data_ptr()),
+        mat2.strides()[0],
+        mat2.strides()[1],
+        reinterpret_cast<int32_t*>(result.data_ptr()),
+        result.strides()[0]);
   }
   return result;
 }

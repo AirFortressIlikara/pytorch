@@ -26,6 +26,118 @@
 #include <omp.h>
 #endif
 
+#if defined(CPU_CAPABILITY_LSX) || defined(CPU_CAPABILITY_LASX)
+namespace at::native {
+namespace {
+
+inline bool allow_int8_mm_omp() {
+#ifdef _OPENMP
+  return !omp_in_parallel();
+#else
+  return false;
+#endif
+}
+
+inline const int8_t* pack_int8_a_if_needed(
+    const void* a,
+    int64_t m,
+    int64_t k,
+    int64_t lda_0,
+    int64_t lda_1,
+    int64_t& a_row_stride,
+    std::vector<int8_t>& buf) {
+  const auto* a_ptr = reinterpret_cast<const int8_t*>(a);
+  if (lda_1 == 1) {
+    a_row_stride = lda_0;
+    return a_ptr;
+  }
+  buf.resize(static_cast<size_t>(m) * static_cast<size_t>(k));
+#ifdef _OPENMP
+#pragma omp parallel for schedule( \
+        static) if (allow_int8_mm_omp() && m * k >= 4096)
+#endif
+  for (int64_t r = 0; r < m; ++r) {
+    const int8_t* src = a_ptr + r * lda_0;
+    int8_t* dst = buf.data() + r * k;
+    for (int64_t j = 0; j < k; ++j) {
+      dst[j] = src[j * lda_1];
+    }
+  }
+  a_row_stride = k;
+  return buf.data();
+}
+
+inline const int8_t* pack_int8_b_if_needed(
+    const int8_t* b,
+    int64_t n,
+    int64_t k,
+    int64_t ldb_0,
+    int64_t ldb_1,
+    int64_t& b_col_stride,
+    std::vector<int8_t>& buf) {
+  if (ldb_0 == 1) {
+    b_col_stride = ldb_1;
+    return b;
+  }
+  buf.resize(static_cast<size_t>(n) * static_cast<size_t>(k));
+  if (ldb_1 == 1) {
+    constexpr int64_t kTile = 32;
+    const int64_t kb_cnt = (k + kTile - 1) / kTile;
+    const int64_t nb_cnt = (n + kTile - 1) / kTile;
+    const int64_t total_blocks = kb_cnt * nb_cnt;
+#ifdef _OPENMP
+#pragma omp parallel for schedule( \
+        static) if (allow_int8_mm_omp() && n * k >= 4096)
+#endif
+    for (int64_t blk = 0; blk < total_blocks; ++blk) {
+      const int64_t nb = (blk / kb_cnt) * kTile;
+      const int64_t kb = (blk % kb_cnt) * kTile;
+      const int64_t n_end = std::min(n, nb + kTile);
+      const int64_t k_end = std::min(k, kb + kTile);
+      int8_t tile[kTile][kTile];
+      for (int64_t j = kb; j < k_end; ++j) {
+        const int8_t* src = b + j * ldb_0 + nb;
+        for (int64_t col = 0; col < n_end - nb; ++col) {
+          tile[col][j - kb] = src[col];
+        }
+      }
+      for (int64_t col = nb; col < n_end; ++col) {
+        std::memcpy(
+            buf.data() + col * k + kb,
+            tile[col - nb],
+            static_cast<size_t>(k_end - kb));
+      }
+    }
+  } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule( \
+        static) if (allow_int8_mm_omp() && n * k >= 4096)
+#endif
+    for (int64_t col = 0; col < n; ++col) {
+      const int8_t* src = b + col * ldb_1;
+      int8_t* dst = buf.data() + col * k;
+      for (int64_t j = 0; j < k; ++j) {
+        dst[j] = src[j * ldb_0];
+      }
+    }
+  }
+  b_col_stride = k;
+  return buf.data();
+}
+
+template <bool is_uint8>
+inline int32_t load_a_scalar(const int8_t* p, int64_t idx) {
+  if constexpr (is_uint8) {
+    return static_cast<int32_t>(static_cast<uint8_t>(p[idx]));
+  } else {
+    return static_cast<int32_t>(p[idx]);
+  }
+}
+
+} // namespace
+} // namespace at::native
+#endif
+
 #if defined(CPU_CAPABILITY_LSX)
 namespace at::native {
 
@@ -352,6 +464,173 @@ void lsx_w8a32_mm_f32(
   }
 }
 
+namespace {
+
+inline int32_t lsx_hsum4_i32(__m128i v) {
+  alignas(16) int32_t tmp[4];
+  __lsx_vst(v, tmp, 0);
+  return (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+}
+
+template <bool is_uint8>
+inline void lsx_unpack_a16(__m128i va, __m128i& lo, __m128i& hi) {
+  if constexpr (is_uint8) {
+    lo = __lsx_vsllwil_hu_bu(va, 0);
+    hi = __lsx_vexth_hu_bu(va);
+  } else {
+    lo = __lsx_vsllwil_h_b(va, 0);
+    hi = __lsx_vexth_h_b(va);
+  }
+}
+
+template <bool is_uint8>
+inline void lsx_madd_i16(
+    __m128i& acc_ev,
+    __m128i& acc_od,
+    __m128i a_lo,
+    __m128i a_hi,
+    __m128i b_lo,
+    __m128i b_hi) {
+  if constexpr (is_uint8) {
+    acc_ev = __lsx_vmaddwev_w_hu_h(acc_ev, a_lo, b_lo);
+    acc_od = __lsx_vmaddwod_w_hu_h(acc_od, a_lo, b_lo);
+    acc_ev = __lsx_vmaddwev_w_hu_h(acc_ev, a_hi, b_hi);
+    acc_od = __lsx_vmaddwod_w_hu_h(acc_od, a_hi, b_hi);
+  } else {
+    acc_ev = __lsx_vmaddwev_w_h(acc_ev, a_lo, b_lo);
+    acc_od = __lsx_vmaddwod_w_h(acc_od, a_lo, b_lo);
+    acc_ev = __lsx_vmaddwev_w_h(acc_ev, a_hi, b_hi);
+    acc_od = __lsx_vmaddwod_w_h(acc_od, a_hi, b_hi);
+  }
+}
+
+template <bool is_uint8>
+void lsx_int8_mm_impl(
+    const int8_t* __restrict__ ap,
+    int64_t a_stride,
+    const int8_t* __restrict__ bp,
+    int64_t b_stride,
+    int32_t* __restrict__ cp,
+    int64_t ldc,
+    int64_t m,
+    int64_t n,
+    int64_t k) {
+  const int64_t m2 = (m / 2) * 2;
+  const int64_t n2 = (n / 2) * 2;
+  const int64_t tiles_m2 = m / 2;
+  const int64_t tiles_n2 = n / 2;
+  const int64_t total_tiles = tiles_m2 * tiles_n2;
+#ifdef _OPENMP
+#pragma omp parallel for schedule( \
+        static) if (allow_int8_mm_omp() && m * n * k >= 32768)
+#endif
+  for (int64_t tile = 0; tile < total_tiles; ++tile) {
+    const int64_t r0 = (tile / tiles_n2) * 2;
+    const int64_t c0 = (tile % tiles_n2) * 2;
+    const int8_t* ar0 = ap + (r0 + 0) * a_stride;
+    const int8_t* ar1 = ap + (r0 + 1) * a_stride;
+    const int8_t* br0 = bp + (c0 + 0) * b_stride;
+    const int8_t* br1 = bp + (c0 + 1) * b_stride;
+    __m128i zero = __lsx_vldi(0);
+    __m128i ev00 = zero, od00 = zero, ev01 = zero, od01 = zero;
+    __m128i ev10 = zero, od10 = zero, ev11 = zero, od11 = zero;
+    int64_t j = 0;
+    for (; j + 16 <= k; j += 16) {
+      __m128i a0_lo, a0_hi, a1_lo, a1_hi;
+      lsx_unpack_a16<is_uint8>(__lsx_vld(ar0 + j, 0), a0_lo, a0_hi);
+      lsx_unpack_a16<is_uint8>(__lsx_vld(ar1 + j, 0), a1_lo, a1_hi);
+      const __m128i vb0 = __lsx_vld(br0 + j, 0);
+      const __m128i b0_lo = __lsx_vsllwil_h_b(vb0, 0);
+      const __m128i b0_hi = __lsx_vexth_h_b(vb0);
+      lsx_madd_i16<is_uint8>(ev00, od00, a0_lo, a0_hi, b0_lo, b0_hi);
+      lsx_madd_i16<is_uint8>(ev10, od10, a1_lo, a1_hi, b0_lo, b0_hi);
+      const __m128i vb1 = __lsx_vld(br1 + j, 0);
+      const __m128i b1_lo = __lsx_vsllwil_h_b(vb1, 0);
+      const __m128i b1_hi = __lsx_vexth_h_b(vb1);
+      lsx_madd_i16<is_uint8>(ev01, od01, a0_lo, a0_hi, b1_lo, b1_hi);
+      lsx_madd_i16<is_uint8>(ev11, od11, a1_lo, a1_hi, b1_lo, b1_hi);
+    }
+    int32_t s00 = lsx_hsum4_i32(__lsx_vadd_w(ev00, od00));
+    int32_t s01 = lsx_hsum4_i32(__lsx_vadd_w(ev01, od01));
+    int32_t s10 = lsx_hsum4_i32(__lsx_vadd_w(ev10, od10));
+    int32_t s11 = lsx_hsum4_i32(__lsx_vadd_w(ev11, od11));
+    for (; j < k; ++j) {
+      const int32_t x0 = load_a_scalar<is_uint8>(ar0, j);
+      const int32_t x1 = load_a_scalar<is_uint8>(ar1, j);
+      const int32_t w0 = static_cast<int32_t>(br0[j]);
+      const int32_t w1 = static_cast<int32_t>(br1[j]);
+      s00 += x0 * w0;
+      s01 += x0 * w1;
+      s10 += x1 * w0;
+      s11 += x1 * w1;
+    }
+    cp[(r0 + 0) * ldc + c0 + 0] = s00;
+    cp[(r0 + 0) * ldc + c0 + 1] = s01;
+    cp[(r0 + 1) * ldc + c0 + 0] = s10;
+    cp[(r0 + 1) * ldc + c0 + 1] = s11;
+  }
+  auto dot1x1 = [&](int64_t r, int64_t col) {
+    const int8_t* ar = ap + r * a_stride;
+    const int8_t* br = bp + col * b_stride;
+    __m128i ev = __lsx_vldi(0), od = __lsx_vldi(0);
+    int64_t j = 0;
+    for (; j + 16 <= k; j += 16) {
+      __m128i a_lo, a_hi;
+      lsx_unpack_a16<is_uint8>(__lsx_vld(ar + j, 0), a_lo, a_hi);
+      const __m128i vb = __lsx_vld(br + j, 0);
+      lsx_madd_i16<is_uint8>(
+          ev, od, a_lo, a_hi, __lsx_vsllwil_h_b(vb, 0), __lsx_vexth_h_b(vb));
+    }
+    int32_t s = lsx_hsum4_i32(__lsx_vadd_w(ev, od));
+    for (; j < k; ++j) {
+      s += load_a_scalar<is_uint8>(ar, j) * static_cast<int32_t>(br[j]);
+    }
+    cp[r * ldc + col] = s;
+  };
+  if (m2 < m) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule( \
+        static) if (allow_int8_mm_omp() && n * k >= 32768)
+#endif
+    for (int64_t col = 0; col < n2; ++col) {
+      dot1x1(m2, col);
+    }
+  }
+  if (n2 < n) {
+    for (int64_t r = 0; r < m; ++r) {
+      dot1x1(r, n2);
+    }
+  }
+}
+
+} // namespace
+
+void lsx_int8_mm_i32(
+    bool is_uint8,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const void* a,
+    int64_t lda_0,
+    int64_t lda_1,
+    const int8_t* b,
+    int64_t ldb_0,
+    int64_t ldb_1,
+    int32_t* c,
+    int64_t ldc) {
+  std::vector<int8_t> a_buf, b_buf;
+  int64_t a_stride = 0, b_stride = 0;
+  const int8_t* ap =
+      pack_int8_a_if_needed(a, m, k, lda_0, lda_1, a_stride, a_buf);
+  const int8_t* bp =
+      pack_int8_b_if_needed(b, n, k, ldb_0, ldb_1, b_stride, b_buf);
+  if (is_uint8) {
+    lsx_int8_mm_impl<true>(ap, a_stride, bp, b_stride, c, ldc, m, n, k);
+  } else {
+    lsx_int8_mm_impl<false>(ap, a_stride, bp, b_stride, c, ldc, m, n, k);
+  }
+}
+
 } // namespace at::native
 
 #elif defined(CPU_CAPABILITY_LASX)
@@ -592,6 +871,202 @@ void lasx_w8a32_mm_f32(
   }
   if (m4 < m) {
     lasx_w8a32_rows_1x4(xp, wp, sp, yp, m4, m, n, k);
+  }
+}
+
+namespace {
+
+inline int32_t lasx_hsum8_i32(__m256i v) {
+  alignas(32) int32_t tmp[8];
+  __lasx_xvst(v, tmp, 0);
+  return ((tmp[0] + tmp[1]) + (tmp[2] + tmp[3])) +
+      ((tmp[4] + tmp[5]) + (tmp[6] + tmp[7]));
+}
+
+template <bool is_uint8>
+inline void lasx_unpack_a32(__m256i va, __m256i& lo, __m256i& hi) {
+  if constexpr (is_uint8) {
+    lo = __lasx_xvsllwil_hu_bu(va, 0);
+    hi = __lasx_xvexth_hu_bu(va);
+  } else {
+    lo = __lasx_xvsllwil_h_b(va, 0);
+    hi = __lasx_xvexth_h_b(va);
+  }
+}
+
+template <bool is_uint8>
+inline void lasx_madd_i16(
+    __m256i& acc_ev,
+    __m256i& acc_od,
+    __m256i a_lo,
+    __m256i a_hi,
+    __m256i b_lo,
+    __m256i b_hi) {
+  if constexpr (is_uint8) {
+    acc_ev = __lasx_xvmaddwev_w_hu_h(acc_ev, a_lo, b_lo);
+    acc_od = __lasx_xvmaddwod_w_hu_h(acc_od, a_lo, b_lo);
+    acc_ev = __lasx_xvmaddwev_w_hu_h(acc_ev, a_hi, b_hi);
+    acc_od = __lasx_xvmaddwod_w_hu_h(acc_od, a_hi, b_hi);
+  } else {
+    acc_ev = __lasx_xvmaddwev_w_h(acc_ev, a_lo, b_lo);
+    acc_od = __lasx_xvmaddwod_w_h(acc_od, a_lo, b_lo);
+    acc_ev = __lasx_xvmaddwev_w_h(acc_ev, a_hi, b_hi);
+    acc_od = __lasx_xvmaddwod_w_h(acc_od, a_hi, b_hi);
+  }
+}
+
+template <bool is_uint8>
+void lasx_int8_mm_impl(
+    const int8_t* __restrict__ ap,
+    int64_t a_stride,
+    const int8_t* __restrict__ bp,
+    int64_t b_stride,
+    int32_t* __restrict__ cp,
+    int64_t ldc,
+    int64_t m,
+    int64_t n,
+    int64_t k) {
+  const int64_t m2 = (m / 2) * 2;
+  const int64_t n4 = (n / 4) * 4;
+  const int64_t tiles_m2 = m / 2;
+  const int64_t tiles_n4 = n / 4;
+  const int64_t total_tiles = tiles_m2 * tiles_n4;
+#ifdef _OPENMP
+#pragma omp parallel for schedule( \
+        static) if (allow_int8_mm_omp() && m * n * k >= 32768)
+#endif
+  for (int64_t tile = 0; tile < total_tiles; ++tile) {
+    const int64_t r0 = (tile / tiles_n4) * 2;
+    const int64_t c0 = (tile % tiles_n4) * 4;
+    const int8_t* ar0 = ap + (r0 + 0) * a_stride;
+    const int8_t* ar1 = ap + (r0 + 1) * a_stride;
+    const int8_t* br0 = bp + (c0 + 0) * b_stride;
+    const int8_t* br1 = bp + (c0 + 1) * b_stride;
+    const int8_t* br2 = bp + (c0 + 2) * b_stride;
+    const int8_t* br3 = bp + (c0 + 3) * b_stride;
+    __m256i zero = __lasx_xvldi(0);
+    __m256i ev00 = zero, od00 = zero, ev01 = zero, od01 = zero;
+    __m256i ev02 = zero, od02 = zero, ev03 = zero, od03 = zero;
+    __m256i ev10 = zero, od10 = zero, ev11 = zero, od11 = zero;
+    __m256i ev12 = zero, od12 = zero, ev13 = zero, od13 = zero;
+    int64_t j = 0;
+    for (; j + 32 <= k; j += 32) {
+      __m256i a0_lo, a0_hi, a1_lo, a1_hi;
+      lasx_unpack_a32<is_uint8>(__lasx_xvld(ar0 + j, 0), a0_lo, a0_hi);
+      lasx_unpack_a32<is_uint8>(__lasx_xvld(ar1 + j, 0), a1_lo, a1_hi);
+      auto accum_col = [&](const int8_t* br,
+                           __m256i& e0,
+                           __m256i& o0,
+                           __m256i& e1,
+                           __m256i& o1) {
+        const __m256i vb = __lasx_xvld(br + j, 0);
+        const __m256i b_lo = __lasx_xvsllwil_h_b(vb, 0);
+        const __m256i b_hi = __lasx_xvexth_h_b(vb);
+        lasx_madd_i16<is_uint8>(e0, o0, a0_lo, a0_hi, b_lo, b_hi);
+        lasx_madd_i16<is_uint8>(e1, o1, a1_lo, a1_hi, b_lo, b_hi);
+      };
+      accum_col(br0, ev00, od00, ev10, od10);
+      accum_col(br1, ev01, od01, ev11, od11);
+      accum_col(br2, ev02, od02, ev12, od12);
+      accum_col(br3, ev03, od03, ev13, od13);
+    }
+    int32_t s00 = lasx_hsum8_i32(__lasx_xvadd_w(ev00, od00));
+    int32_t s01 = lasx_hsum8_i32(__lasx_xvadd_w(ev01, od01));
+    int32_t s02 = lasx_hsum8_i32(__lasx_xvadd_w(ev02, od02));
+    int32_t s03 = lasx_hsum8_i32(__lasx_xvadd_w(ev03, od03));
+    int32_t s10 = lasx_hsum8_i32(__lasx_xvadd_w(ev10, od10));
+    int32_t s11 = lasx_hsum8_i32(__lasx_xvadd_w(ev11, od11));
+    int32_t s12 = lasx_hsum8_i32(__lasx_xvadd_w(ev12, od12));
+    int32_t s13 = lasx_hsum8_i32(__lasx_xvadd_w(ev13, od13));
+    for (; j < k; ++j) {
+      const int32_t x0 = load_a_scalar<is_uint8>(ar0, j);
+      const int32_t x1 = load_a_scalar<is_uint8>(ar1, j);
+      const int32_t w0 = static_cast<int32_t>(br0[j]);
+      const int32_t w1 = static_cast<int32_t>(br1[j]);
+      const int32_t w2 = static_cast<int32_t>(br2[j]);
+      const int32_t w3 = static_cast<int32_t>(br3[j]);
+      s00 += x0 * w0;
+      s01 += x0 * w1;
+      s02 += x0 * w2;
+      s03 += x0 * w3;
+      s10 += x1 * w0;
+      s11 += x1 * w1;
+      s12 += x1 * w2;
+      s13 += x1 * w3;
+    }
+    cp[(r0 + 0) * ldc + c0 + 0] = s00;
+    cp[(r0 + 0) * ldc + c0 + 1] = s01;
+    cp[(r0 + 0) * ldc + c0 + 2] = s02;
+    cp[(r0 + 0) * ldc + c0 + 3] = s03;
+    cp[(r0 + 1) * ldc + c0 + 0] = s10;
+    cp[(r0 + 1) * ldc + c0 + 1] = s11;
+    cp[(r0 + 1) * ldc + c0 + 2] = s12;
+    cp[(r0 + 1) * ldc + c0 + 3] = s13;
+  }
+  auto dot1x1 = [&](int64_t r, int64_t col) {
+    const int8_t* ar = ap + r * a_stride;
+    const int8_t* br = bp + col * b_stride;
+    __m256i ev = __lasx_xvldi(0), od = __lasx_xvldi(0);
+    int64_t j = 0;
+    for (; j + 32 <= k; j += 32) {
+      __m256i a_lo, a_hi;
+      lasx_unpack_a32<is_uint8>(__lasx_xvld(ar + j, 0), a_lo, a_hi);
+      const __m256i vb = __lasx_xvld(br + j, 0);
+      lasx_madd_i16<is_uint8>(
+          ev,
+          od,
+          a_lo,
+          a_hi,
+          __lasx_xvsllwil_h_b(vb, 0),
+          __lasx_xvexth_h_b(vb));
+    }
+    int32_t s = lasx_hsum8_i32(__lasx_xvadd_w(ev, od));
+    for (; j < k; ++j) {
+      s += load_a_scalar<is_uint8>(ar, j) * static_cast<int32_t>(br[j]);
+    }
+    cp[r * ldc + col] = s;
+  };
+  if (m2 < m) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule( \
+        static) if (allow_int8_mm_omp() && n * k >= 32768)
+#endif
+    for (int64_t col = 0; col < n4; ++col) {
+      dot1x1(m2, col);
+    }
+  }
+  for (int64_t col = n4; col < n; ++col) {
+    for (int64_t r = 0; r < m; ++r) {
+      dot1x1(r, col);
+    }
+  }
+}
+
+} // namespace
+
+void lasx_int8_mm_i32(
+    bool is_uint8,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const void* a,
+    int64_t lda_0,
+    int64_t lda_1,
+    const int8_t* b,
+    int64_t ldb_0,
+    int64_t ldb_1,
+    int32_t* c,
+    int64_t ldc) {
+  std::vector<int8_t> a_buf, b_buf;
+  int64_t a_stride = 0, b_stride = 0;
+  const int8_t* ap =
+      pack_int8_a_if_needed(a, m, k, lda_0, lda_1, a_stride, a_buf);
+  const int8_t* bp =
+      pack_int8_b_if_needed(b, n, k, ldb_0, ldb_1, b_stride, b_buf);
+  if (is_uint8) {
+    lasx_int8_mm_impl<true>(ap, a_stride, bp, b_stride, c, ldc, m, n, k);
+  } else {
+    lasx_int8_mm_impl<false>(ap, a_stride, bp, b_stride, c, ldc, m, n, k);
   }
 }
 

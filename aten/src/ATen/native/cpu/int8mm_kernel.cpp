@@ -459,8 +459,51 @@ void int8pack_mm_kernel(
   }
 }
 
+void int8_mm_kernel(
+    bool is_uint8,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const void* a,
+    int64_t lda_0,
+    int64_t lda_1,
+    const int8_t* b,
+    int64_t ldb_0,
+    int64_t ldb_1,
+    int32_t* c,
+    int64_t ldc) {
+#if defined(CPU_CAPABILITY_LASX)
+  at::native::lasx_int8_mm_i32(
+      is_uint8, m, n, k, a, lda_0, lda_1, b, ldb_0, ldb_1, c, ldc);
+#elif defined(CPU_CAPABILITY_LSX)
+  at::native::lsx_int8_mm_i32(
+      is_uint8, m, n, k, a, lda_0, lda_1, b, ldb_0, ldb_1, c, ldc);
+#else
+  auto compute = [&](const auto* a_ptr) {
+    at::parallel_for(0, m * n, 1, [&](int64_t start, int64_t end) {
+      for (const auto i : c10::irange(start, end)) {
+        const int64_t row = i / n;
+        const int64_t col = i % n;
+        int32_t acc = 0;
+        for (const auto kk : c10::irange(k)) {
+          acc += static_cast<int32_t>(a_ptr[row * lda_0 + kk * lda_1]) *
+              static_cast<int32_t>(b[kk * ldb_0 + col * ldb_1]);
+        }
+        c[row * ldc + col] = acc;
+      }
+    });
+  };
+  if (is_uint8) {
+    compute(reinterpret_cast<const uint8_t*>(a));
+  } else {
+    compute(reinterpret_cast<const int8_t*>(a));
+  }
+#endif
+}
+
 } // anonymous namespace
 
 ALSO_REGISTER_AVX512_DISPATCH(int8pack_mm_stub, &int8pack_mm_kernel)
+ALSO_REGISTER_AVX512_DISPATCH(int8_mm_stub, &int8_mm_kernel)
 
 } // at::native
