@@ -238,6 +238,15 @@ TORCH_API void lsx_w8a32_mm_f32(
     int64_t n,
     int64_t k);
 
+TORCH_API void lasx_w8a32_mm_f32(
+    const float* xp,
+    const int8_t* wp,
+    const float* sp,
+    float* yp,
+    int64_t m,
+    int64_t n,
+    int64_t k);
+
 // Data gradients of the two quantised linears above.
 TORCH_API void lsx_w4a32_dx_f32(
     const float* dy,
