@@ -5,11 +5,12 @@
 #include <ATen/Parallel.h>
 #include <ATen/cpu/vec/functional.h>
 #include <ATen/cpu/vec/vec.h>
+#include <ATen/native/CPUBlas.h>
 #include <ATen/native/cpu/LsxOps.h>
 #include <ATen/native/cpu/int_mm_kernel.h>
 #include <ATen/native/cpu/utils.h>
-#include <c10/util/irange.h>
 #include <c10/util/Unroll.h>
+#include <c10/util/irange.h>
 
 #if (defined(_WIN32) || defined(_WIN64))
 #define RESTRICT __restrict
@@ -447,6 +448,59 @@ void int8pack_mm_kernel(
         A.size(0),
         B.size(0),
         A.size(1));
+    return;
+  }
+  if ((C.dtype() == kHalf || C.dtype() == kBFloat16) &&
+      A.dtype() == C.dtype() && scales.scalar_type() == C.dtype() &&
+      A.dim() == 2 && B.dim() == 2 && B.dtype() == kChar && A.is_contiguous() &&
+      B.is_contiguous() && scales.is_contiguous() &&
+      !at::in_parallel_region() && A.size(1) == B.size(1) && A.size(0) > 0 &&
+      B.size(0) > 0) {
+    const int64_t m = A.size(0);
+    const int64_t n = B.size(0);
+    const int64_t k = A.size(1);
+    const auto dt = C.scalar_type();
+    auto cvt_par = [&](bool to_float,
+                       int64_t total,
+                       const void* src,
+                       void* dst,
+                       size_t elem_sz) {
+      at::parallel_for(0, total, 4096, [&](int64_t start, int64_t end) {
+        const auto* sp = static_cast<const char*>(src);
+        auto* dp = static_cast<char*>(dst);
+        if (to_float) {
+          cpublas::reduced_cvt_stub(
+              kCPU,
+              dt,
+              true,
+              end - start,
+              sp + start * elem_sz,
+              dp + start * sizeof(float));
+        } else {
+          cpublas::reduced_cvt_stub(
+              kCPU,
+              dt,
+              false,
+              end - start,
+              sp + start * sizeof(float),
+              dp + start * elem_sz);
+        }
+      });
+    };
+    const size_t elem_sz = c10::elementSize(dt);
+    auto a_f = std::make_unique<float[]>(static_cast<size_t>(m * k));
+    auto s_f = std::make_unique<float[]>(static_cast<size_t>(n));
+    auto c_f = std::make_unique<float[]>(static_cast<size_t>(m * n));
+    cvt_par(true, m * k, A.const_data_ptr(), a_f.get(), elem_sz);
+    cpublas::reduced_cvt_stub(
+        kCPU, dt, true, n, scales.const_data_ptr(), s_f.get());
+#if defined(CPU_CAPABILITY_LASX)
+    at::native::lasx_w8a32_mm_f32(
+#else
+    at::native::lsx_w8a32_mm_f32(
+#endif
+        a_f.get(), B.const_data_ptr<int8_t>(), s_f.get(), c_f.get(), m, n, k);
+    cvt_par(false, m * n, c_f.get(), C.data_ptr(), elem_sz);
     return;
   }
 #endif
