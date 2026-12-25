@@ -163,6 +163,10 @@ file(GLOB_RECURSE native_mps_h CONFIGURE_DEPENDS "native/mps/*.h")
 file(GLOB_RECURSE native_sparse_mps_mm CONFIGURE_DEPENDS "native/sparse/mps/*.mm")
 file(GLOB_RECURSE native_mps_sparse_metal CONFIGURE_DEPENDS "native/sparse/mps/*.metal")
 
+file(GLOB lggpu_cpp CONFIGURE_DEPENDS "lggpu/*.cpp")
+file(GLOB native_lggpu_cpp CONFIGURE_DEPENDS "native/lggpu/*.cpp")
+file(GLOB native_lggpu_kcd_cpp CONFIGURE_DEPENDS "native/lggpu/kcd/*.cpp")
+
 file(GLOB native_sparse_cpp CONFIGURE_DEPENDS "native/sparse/*.cpp")
 file(GLOB native_quantized_cpp CONFIGURE_DEPENDS
             "native/quantized/*.cpp"
@@ -1034,6 +1038,37 @@ if(USE_ROCM)
   # list(APPEND ATen_HIP_DEPENDENCY_LIBS ATEN_CUDA_FILES_GEN_LIB)
 endif()
 
+if(USE_LGGPU)
+  set(ATen_LGGPU_SRCS ${lggpu_cpp} ${native_lggpu_cpp} ${native_lggpu_kcd_cpp})
+  if(NOT LGGPU_PACK_LIB OR NOT LGGPU_RT_LIB OR NOT LGGPU_BLAS_LIB)
+    message(FATAL_ERROR
+            "LGGPU_PACK_LIB / LGGPU_RT_LIB / LGGPU_BLAS_LIB not exported from c10/lggpu")
+  endif()
+  include(../../../cmake/Lggpu.cmake)
+  if(LGGPU_KERNEL_DIR)
+    lggpu_embed_kernels(LGGPU_KERNEL_SRCS KERNEL_DIR "${LGGPU_KERNEL_DIR}")
+  else()
+    # Default path: compile the in-tree .cl kernels with lg200-llvm first.
+    lggpu_build_images(LGGPU_IMAGES_DIR OUT_DIR "${CMAKE_BINARY_DIR}/lggpu-kernels")
+    lggpu_embed_kernels(
+      LGGPU_KERNEL_SRCS KERNEL_DIR "${LGGPU_IMAGES_DIR}" GENERATED TRUE
+      EXTRA_DEPENDS "${LGGPU_IMAGES_DIR}/.lggpu-images.stamp")
+  endif()
+  # Build the embedded byte arrays into a STATIC target in this directory scope
+  # so the custom-command OUTPUT rule is visible here and caffe2/ only links it.
+  add_library(lggpu_kernel_data STATIC ${LGGPU_KERNEL_SRCS})
+  target_include_directories(lggpu_kernel_data PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+  set_target_properties(lggpu_kernel_data PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  if(TARGET ATEN_LGGPU_IMAGES_TARGET)
+    add_dependencies(lggpu_kernel_data ATEN_LGGPU_IMAGES_TARGET)
+  endif()
+  list(APPEND ATen_LGGPU_DEPENDENCY_LIBS
+       lggpu_kernel_data
+       "${LGGPU_BLAS_LIB}"
+       "${LGGPU_PACK_LIB}"
+       "${LGGPU_RT_LIB}")
+endif()
+
 set(ATEN_INCLUDE_DIR "${CMAKE_INSTALL_PREFIX}/${AT_INSTALL_INCLUDE_DIR}")
 configure_file(ATenConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/cmake-exports/ATenConfig.cmake")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/cmake-exports/ATenConfig.cmake"
@@ -1092,6 +1127,8 @@ set(ATen_CUDA_CU_SRCS_W_SORT_BY_KEY ${ATen_CUDA_CU_SRCS_W_SORT_BY_KEY} PARENT_SC
 set(ATen_NVRTC_STUB_SRCS ${ATen_NVRTC_STUB_SRCS} PARENT_SCOPE)
 set(ATen_HIP_SRCS ${ATen_HIP_SRCS} PARENT_SCOPE)
 set(ATen_MPS_SRCS ${ATen_MPS_SRCS} PARENT_SCOPE)
+set(ATen_LGGPU_SRCS ${ATen_LGGPU_SRCS} PARENT_SCOPE)
+set(ATen_LGGPU_DEPENDENCY_LIBS ${ATen_LGGPU_DEPENDENCY_LIBS} PARENT_SCOPE)
 set(ATen_XPU_SRCS ${ATen_XPU_SRCS} PARENT_SCOPE)
 set(ATen_QUANTIZED_SRCS ${ATen_QUANTIZED_SRCS} PARENT_SCOPE)
 set(ATen_CPU_TEST_SRCS ${ATen_CPU_TEST_SRCS} PARENT_SCOPE)
