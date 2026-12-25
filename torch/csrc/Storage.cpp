@@ -149,6 +149,7 @@ static PyObject* THPStorage_pynew(
       case at::DeviceType::HPU:
       case at::DeviceType::Meta:
       case at::DeviceType::PrivateUse1:
+      case at::DeviceType::LGGPU:
       case at::DeviceType::MAIA:
       case at::DeviceType::MTIA:
         allocator = c10::GetAllocator(device.type());

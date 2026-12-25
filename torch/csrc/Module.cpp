@@ -93,6 +93,7 @@
 #include <torch/csrc/jit/python/python_tracer.h>
 #include <torch/csrc/jit/serialization/pickler.h>
 #include <torch/csrc/lazy/python/init.h>
+#include <torch/csrc/lggpu/Module.h>
 #include <torch/csrc/monitor/python_init.h>
 #include <torch/csrc/mps/Module.h>
 #include <torch/csrc/mtia/Module.h>
@@ -2696,6 +2697,9 @@ PyObject* initModule() {
 #ifdef USE_MPS
   torch::mps::initModule(module);
   THPMPSStream_init(module);
+#endif
+#ifdef USE_LGGPU
+  torch::lggpu::initLggpuBindings(module);
 #endif
 #ifdef USE_XPU
   torch::xpu::initModule(module);
