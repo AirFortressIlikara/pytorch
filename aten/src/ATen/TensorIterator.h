@@ -73,7 +73,15 @@ namespace internal {
 // deemed inefficient to parallelise over arrays shorter than 32768. Further,
 // no parallel algorithm (such as parallel_reduce) should split work into
 // smaller than GRAIN_SIZE chunks.
+#if defined(__loongarch__)
+// Measured on LoongArch64 (2K3000L 8C/8T LSX and 3A6000 4C/8T LASX/LSX, both
+// 64 KiB L1d/core): 4096 keeps <=4K single-threaded (avoiding ~1 us OpenMP
+// wake overhead) while outperforming 32768 on 8K-128K (1.8x-8.6x on 2K3000L,
+// 1.2x-3.9x on 3A6000 in fp32 elementwise microbenchmarks).
+constexpr int64_t GRAIN_SIZE = 4096;
+#else
 constexpr int64_t GRAIN_SIZE = 32768;
+#endif
 
 // Storage for a non-owning Tensor, without needing to include Tensor.h
 class TORCH_API OpaqueOptionalTensorRef {
