@@ -1035,6 +1035,13 @@ if(MSVC)
   append_cxx_flag_if_supported("/utf-8" CMAKE_CXX_FLAGS)
 endif()
 
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^loongarch"
+   AND NOT CMAKE_CXX_FLAGS MATCHES "-mcmodel=")
+  # Multi-capability LSX/LASX builds can push libtorch_cpu.so .text past the
+  # +/-128 MB range of R_LARCH_B26; medium emits relaxable R_LARCH_CALL36.
+  append_cxx_flag_if_supported("-mcmodel=medium" CMAKE_CXX_FLAGS)
+endif()
+
 # Note for ROCM platform: 1. USE_ROCM is always ON until
 # include(cmake/Dependencies.cmake) 2. USE_CUDA will become OFF during
 # re-configuration Truth Table: CUDA 1st pass: USE_CUDA=True;USE_ROCM=True,
