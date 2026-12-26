@@ -135,7 +135,7 @@ inline void set_autocast_gpu_dtype(at::ScalarType dtype) {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 AT_FORALL_DEPRECATED_AUTOCAST_BACKENDS(DECLARE_DEPRECATED_AUTOCAST_APIS)
 
-const std::array<at::DeviceType, 10> _AUTOCAST_SUPPORTED_DEVICES{
+const std::array<at::DeviceType, 11> _AUTOCAST_SUPPORTED_DEVICES{
     at::kCPU,
     at::kCUDA,
     at::kMTIA,
@@ -145,7 +145,8 @@ const std::array<at::DeviceType, 10> _AUTOCAST_SUPPORTED_DEVICES{
     at::kHPU,
     at::kXLA,
     at::kPrivateUse1,
-    at::kMPS};
+    at::kMPS,
+    at::kLGGPU};
 
 namespace {
 inline bool is_autocast_eligible(
@@ -174,6 +175,8 @@ inline bool is_autocast_eligible(
       return tensor.is_privateuseone() && tensor.is_floating_point();
     case c10::DeviceType::MPS:
       return tensor.is_mps() && tensor.is_floating_point();
+    case c10::DeviceType::LGGPU:
+      return tensor.is_lggpu() && tensor.is_floating_point();
     default:
       return false;
   }
@@ -203,6 +206,8 @@ inline DispatchKey get_autocast_dispatch_key_from_device_type(
       return DispatchKey::AutocastPrivateUse1;
     case c10::DeviceType::MPS:
       return DispatchKey::AutocastMPS;
+    case c10::DeviceType::LGGPU:
+      return DispatchKey::AutocastPrivateUse1;
     default:
       TORCH_CHECK(
           false,

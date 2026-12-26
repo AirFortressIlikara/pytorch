@@ -46,6 +46,7 @@ std::optional<c10::DeviceType> getAccelerator(bool checked) {
   DETECT_AND_ASSIGN_ACCELERATOR_COMP(HIP)
   DETECT_AND_ASSIGN_ACCELERATOR_COMP(MPS)
   DETECT_AND_ASSIGN_ACCELERATOR_COMP(HPU)
+  DETECT_AND_ASSIGN_ACCELERATOR_COMP(LGGPU)
   if (checked) {
     TORCH_CHECK(
         device_type, "Cannot access accelerator device when none is available.")
@@ -64,6 +65,7 @@ bool isAccelerator(c10::DeviceType device_type) {
     case at::kMPS:
     case at::kHPU:
     case at::kPrivateUse1:
+    case at::kLGGPU:
       return true;
     default:
       return false;

@@ -285,6 +285,7 @@
     CUDA: native_dropout_backward_cuda
     MPS: native_dropout_backward_mps
     XPU: native_dropout_backward_xpu
+    LGGPU: native_dropout_backward_lggpu
   autogen: native_dropout_backward.out
   tags: pointwise
 
@@ -547,6 +548,7 @@
     MkldnnCPU: mkldnn_add
     ZeroTensor: add_zerotensor
     Meta: add_Tensor_meta
+    LGGPU: add_lggpu
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_add_Tensor
   tags: [core, pointwise]
 
@@ -573,6 +575,7 @@
     SparseCPU, SparseMeta: add_out_sparse_cpu
     SparseCUDA: add_out_sparse_cuda
     SparseMPS: add_out_sparse_mps
+    LGGPU: add_out_lggpu
     SparseXPU: add_out_sparse_xpu
     SparseCsrCPU, SparseCsrMeta: add_out_sparse_compressed_cpu
     SparseCsrCUDA: add_out_sparse_compressed_cuda
@@ -615,6 +618,7 @@
   variants: function, method
   dispatch:
     CompositeExplicitAutograd: add
+    LGGPU: add_scalar_lggpu
   tags: [core, pointwise]
 
 - func: add_.Scalar(Tensor(a!) self, Scalar other, Scalar alpha=1) -> Tensor(a!)
@@ -929,6 +933,7 @@
   variants: function, method
   dispatch:
     ZeroTensor, CPU, CUDA, MTIA, MPS, XPU: as_strided_tensorimpl
+    LGGPU: as_strided_lggpu
     Meta: as_strided_tensorimpl_meta_symint
     QuantizedCPU, QuantizedCUDA: as_strided_qtensorimpl
   device_check: NoCheck
@@ -1408,6 +1413,7 @@
     SparseCPU, SparseCUDA, SparseMPS, SparseXPU: cat_sparse
     QuantizedCPU: cat_quantized_cpu
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: cat_nested
+    LGGPU: cat_lggpu
   tags: core
 
 - func: cat.out(Tensor[] tensors, int dim=0, *, Tensor(a!) out) -> Tensor(a!)
@@ -1690,6 +1696,7 @@
 - func: convolution_overrideable(Tensor input, Tensor weight, Tensor? bias, SymInt[] stride, SymInt[] padding, SymInt[] dilation, bool transposed, SymInt[] output_padding, SymInt groups) -> Tensor
   dispatch:
     CompositeExplicitAutograd: convolution_overrideable
+    LGGPU: convolution_overrideable_lggpu
   autogen: convolution_overrideable.out
 
 - func: convolution_backward_overrideable(Tensor grad_output, Tensor input, Tensor weight, SymInt[] stride, SymInt[] padding, SymInt[] dilation, bool transposed, SymInt[] output_padding, SymInt groups, bool[3] output_mask) -> (Tensor grad_input, Tensor grad_weight, Tensor grad_bias)
@@ -1782,13 +1789,15 @@
     CompositeExplicitAutograd: copy_out
 
 - func: _copy_from(Tensor self, Tensor dst, bool non_blocking=False) -> Tensor
-  dispatch: {}
+  dispatch:
+    LGGPU: _copy_from_lggpu
   autogen: _copy_from.out
 
 # We need this to be able to properly copy from a CPU to an XLA tensor with different sizes.
 # See https://github.com/pytorch/xla/issues/2881
 - func: _copy_from_and_resize(Tensor self, Tensor dst) -> Tensor
-  dispatch: {}
+  dispatch:
+    LGGPU: _copy_from_and_resize_lggpu
   autogen: _copy_from_and_resize.out
 
 - func: cos(Tensor self) -> Tensor
@@ -2119,6 +2128,7 @@
     ZeroTensor: div_zerotensor
     Meta: div_Tensor_meta
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_div_Tensor
+    LGGPU: div_lggpu
   tags: [core, pointwise]
 
 - func: div_.Tensor(Tensor(a!) self, Tensor other) -> Tensor(a!)
@@ -2136,6 +2146,7 @@
   dispatch:
     CPU, CUDA, MPS, MTIA, XPU: div_out
     SparseCPU, SparseCUDA, SparseMPS, SparseXPU: div_out_sparse_zerodim
+    LGGPU: div_out_lggpu
   tags: pointwise
 
 - func: div.Tensor_mode(Tensor self, Tensor other, *, str? rounding_mode) -> Tensor
@@ -2170,6 +2181,7 @@
   dispatch:
     CompositeExplicitAutograd: div
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_div_Scalar
+    LGGPU: div_scalar_lggpu
   tags: [core, pointwise]
 
 - func: div_.Scalar(Tensor(a!) self, Scalar other) -> Tensor(a!)
@@ -2286,6 +2298,7 @@
     CUDA: embedding_dense_backward_cuda
     MPS: embedding_dense_backward_mps
     XPU: embedding_dense_backward_xpu
+    LGGPU: embedding_dense_backward_lggpu
   autogen: embedding_dense_backward.out
   tags: core
 
@@ -2369,6 +2382,7 @@
     CUDA: empty_cuda
     MPS: empty_mps
     XPU: empty_xpu
+    LGGPU: empty_lggpu
     Meta: empty_meta_symint
     MkldnnCPU: empty_mkldnn
     SparseCPU, SparseCUDA, SparseMPS, SparseXPU: empty_sparse
@@ -2449,6 +2463,7 @@
     CUDA: resize_cuda_
     MPS: resize_mps_
     XPU: resize_xpu_
+    LGGPU: resize_lggpu_
     QuantizedCPU: quantized_resize_cpu_
     SparseCsrCPU, SparseCsrCUDA, SparseCsrMeta, SparseCsrXPU: resize_sparse_csr_
   autogen: resize, resize.out
@@ -2491,6 +2506,7 @@
     CUDA: empty_strided_cuda
     MPS: empty_strided_mps
     XPU: empty_strided_xpu
+    LGGPU: empty_strided_lggpu
     Meta: empty_strided_meta_symint
     QuantizedCPU, QuantizedCUDA: empty_strided_unknown_quantized
   autogen: empty_strided.out
@@ -2948,6 +2964,7 @@
 - func: native_group_norm(Tensor input, Tensor? weight, Tensor? bias, SymInt N, SymInt C, SymInt HxW, int group, float eps) -> (Tensor, Tensor, Tensor)
   dispatch:
     CPU, CUDA, MPS, XPU: native_group_norm
+    LGGPU: native_group_norm_lggpu
     CompositeExplicitAutograd: math_group_norm
   autogen: native_group_norm.out
   tags: core
@@ -3079,6 +3096,8 @@
 - func: index_copy_(Tensor(a!) self, int dim, Tensor index, Tensor source) -> Tensor(a!)
   variants: method
   structured_delegate: index_copy.out
+  dispatch:
+    LGGPU: index_copy_inplace_lggpu
 
 - func: index_copy(Tensor self, int dim, Tensor index, Tensor source) -> Tensor
   variants: function, method
@@ -3294,6 +3313,7 @@
     CUDA: layer_norm_cuda
     MPS: layer_norm_mps
     XPU: layer_norm_xpu
+    LGGPU: native_layer_norm_lggpu
     CompositeExplicitAutograd: math_native_layer_norm
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: nested_layer_norm
   autogen: native_layer_norm.out
@@ -3305,6 +3325,7 @@
     CUDA: layer_norm_backward_cuda
     MPS: layer_norm_backward_mps
     XPU: layer_norm_backward_xpu
+    LGGPU: native_layer_norm_backward_lggpu
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: layer_norm_backward_nested
   autogen: native_layer_norm_backward.out
   tags: core
@@ -4154,6 +4175,7 @@
   dispatch:
     SparseCPU, SparseCUDA, SparseMPS, SparseXPU: _sparse_mm
     SparseCsrCPU, SparseCsrCUDA, SparseCsrMeta, SparseCsrXPU: _sparse_csr_mm
+    LGGPU: mm_lggpu
   tags: core
 
 - func: mm.out(Tensor self, Tensor mat2, *, Tensor(a!) out) -> Tensor(a!)
@@ -4183,6 +4205,7 @@
     CUDA: _int_mm_cuda
     MPS: _int_mm_mps
     XPU: _int_mm_xpu
+    LGGPU: int_mm_lggpu
 
 - func: _int_mm.out(Tensor self, Tensor mat2, *, Tensor(a!) out) -> Tensor(a!)
   dispatch:
@@ -4231,6 +4254,7 @@
     CUDA: _weight_int8pack_mm_cuda
     MPS: _weight_int8pack_mm_mps
     XPU: _weight_int8pack_mm_xpu
+    LGGPU: weight_int8pack_mm_lggpu
 
 - func: _sparse_mm(Tensor sparse, Tensor dense) -> Tensor
   python_module: sparse
@@ -4265,6 +4289,7 @@
     MkldnnCPU: mkldnn_mul
     ZeroTensor: mul_zerotensor
     Meta: mul_Tensor_meta
+    LGGPU: mul_lggpu
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_mul_Tensor
   tags: [core, pointwise]
 
@@ -4291,6 +4316,7 @@
     SparseXPU: mul_out_sparse_xpu
     SparseCsrCPU, SparseCsrCUDA, SparseCsrMeta, SparseCsrXPU: mul_out_sparse_csr
     MkldnnCPU: mkldnn_mul_out
+    LGGPU: mul_out_lggpu
   tags: pointwise
   # For C++ only, until we have conversion from C++ numbers to Tensor
 
@@ -4301,6 +4327,7 @@
     CompositeExplicitAutograd: mul
     SparseCsrCPU, SparseCsrCUDA, SparseCsrMeta, SparseCsrXPU: mul_scalar_sparse_csr
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_mul_Scalar
+    LGGPU: mul_scalar_lggpu
   tags: [core, pointwise]
 
 - func: mul_.Scalar(Tensor(a!) self, Scalar other) -> Tensor(a!)
@@ -5023,6 +5050,7 @@
   device_guard: False
   dispatch:
     CPU, CUDA, Meta, QuantizedCPU, QuantizedCUDA, MPS, MTIA, XPU: _reshape_alias
+    LGGPU: _reshape_alias_lggpu
     ZeroTensor: _reshape_alias_symint
     # We don't need to support mkldnn since this is handled explicitly by the reshape operator.
 
@@ -5102,6 +5130,7 @@
   variants: function, method
   dispatch:
     CPU, CUDA, MPS, XPU: relu
+    LGGPU: relu_lggpu
     MTIA: relu_mtia
     MkldnnCPU: mkldnn_relu
     QuantizedCPU: relu_quantized_cpu
@@ -5116,6 +5145,7 @@
   variants: function, method
   dispatch:
     CPU, CUDA, MPS, XPU: relu_
+    LGGPU: relu_inplace_lggpu
     MTIA: relu_mtia_
     MkldnnCPU: mkldnn_relu_
     QuantizedCPU: relu_quantized_cpu_
@@ -5158,6 +5188,7 @@
     CUDA: gelu_out_cuda
     MPS: gelu_out_mps
     XPU: gelu_out_xpu
+    LGGPU: gelu_out_lggpu
 
 - func: gelu_(Tensor(a!) self, *, str approximate='none') -> Tensor(a!)
   structured_delegate: gelu.out
@@ -5165,6 +5196,7 @@
   python_module: nn
   dispatch:
     QuantizedCPU: gelu_quantized_cpu_
+    LGGPU: gelu_inplace_lggpu
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_gelu_
 
 - func: gelu(Tensor self, *, str approximate='none') -> Tensor
@@ -5175,6 +5207,7 @@
     MkldnnCPU: mkldnn_gelu
     QuantizedCPU: gelu_quantized_cpu
     QuantizedCUDA: gelu_quantized_cuda
+    LGGPU: gelu_lggpu
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_gelu
   tags: [core, pointwise]
 
@@ -5272,10 +5305,16 @@
 
 - func: selu(Tensor self) -> Tensor
   device_check: NoCheck   # TensorIterator
+  dispatch:
+    CompositeImplicitAutograd: selu
+    LGGPU: selu_lggpu
   tags: pointwise
 
 - func: selu_(Tensor(a!) self) -> Tensor(a!)
   device_check: NoCheck   # TensorIterator
+  dispatch:
+    CompositeImplicitAutograd: selu_
+    LGGPU: selu_inplace_lggpu
   tags: pointwise
 
 - func: celu(Tensor self, Scalar alpha=1.0) -> Tensor
@@ -5296,6 +5335,7 @@
   python_module: nn
   dispatch:
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_silu
+    LGGPU: silu_lggpu
   tags: pointwise
 
 - func: silu_(Tensor(a!) self) -> Tensor(a!)
@@ -5303,6 +5343,7 @@
   python_module: nn
   dispatch:
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_silu_
+    LGGPU: silu_inplace_lggpu
   tags: pointwise
 
 - func: silu.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)
@@ -5311,6 +5352,7 @@
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, MTIA, XPU: silu_out
+    LGGPU: silu_out_lggpu
   tags: pointwise
 
 - func: silu_backward.grad_input(Tensor grad_output, Tensor self, *, Tensor(a!) grad_input) -> Tensor(a!)
@@ -5332,11 +5374,15 @@
 - func: mish(Tensor self) -> Tensor
   structured_delegate: mish.out
   python_module: nn
+  dispatch:
+    LGGPU: mish_lggpu
   tags: pointwise
 
 - func: mish_(Tensor(a!) self) -> Tensor(a!)
   structured_delegate: mish.out
   python_module: nn
+  dispatch:
+    LGGPU: mish_inplace_lggpu
 
 - func: mish.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)
   structured: True
@@ -5344,6 +5390,7 @@
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: mish_out
+    LGGPU: mish_out_lggpu
 
 - func: mish_backward(Tensor grad_output, Tensor self) -> Tensor
   python_module: nn
@@ -5358,6 +5405,7 @@
   dispatch:
     QuantizedCPU: sigmoid_quantized_cpu
     MkldnnCPU: mkldnn_sigmoid
+    LGGPU: sigmoid_lggpu
   tags: [core, pointwise]
 
 - func: sigmoid_(Tensor(a!) self) -> Tensor(a!)
@@ -5366,6 +5414,7 @@
   variants: function, method
   dispatch:
     MkldnnCPU: mkldnn_sigmoid_
+    LGGPU: sigmoid_inplace_lggpu
   tags: pointwise
 
 - func: sigmoid.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)
@@ -5374,6 +5423,7 @@
   structured_inherits: TensorIteratorBase
   dispatch:
     CPU, CUDA, MPS, XPU: sigmoid_out
+    LGGPU: sigmoid_out_lggpu
   tags: pointwise
 
 - func: logit(Tensor self, float? eps=None) -> Tensor
@@ -5612,6 +5662,7 @@
   dispatch:
     MkldnnCPU: mkldnn_softmax
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: softmax_nested
+    LGGPU: softmax_lggpu
   tags: core
 
 - func: _softmax.out(Tensor self, int dim, bool half_to_float, *, Tensor(a!) out) -> Tensor(a!)
@@ -5621,6 +5672,7 @@
     CUDA: softmax_cuda_out
     MPS: softmax_mps_out
     XPU: softmax_xpu_out
+    LGGPU: softmax_out_lggpu
 
 - func: _softmax_backward_data(Tensor grad_output, Tensor output, int dim, ScalarType input_dtype) -> Tensor
   structured_delegate: _softmax_backward_data.out
@@ -6049,6 +6101,7 @@
     SparseCPU, SparseCUDA, SparseMPS, SparseXPU: tanh_sparse
     SparseCsrCPU, SparseCsrCUDA, SparseCsrMeta, SparseCsrXPU: tanh_sparse_csr
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_tanh
+    LGGPU: tanh_lggpu
   tags: [core, pointwise]
 
 - func: tanh_(Tensor(a!) self) -> Tensor(a!)
@@ -6060,6 +6113,7 @@
     SparseCPU, SparseCUDA, SparseMPS, SparseXPU: tanh_sparse_
     SparseCsrCPU, SparseCsrCUDA, SparseCsrMeta, SparseCsrXPU: tanh_sparse_csr_
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_tanh_
+    LGGPU: tanh_inplace_lggpu
   tags: pointwise
 
 - func: tanh.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)
@@ -6068,6 +6122,7 @@
   structured_inherits: TensorIteratorBase
   dispatch:
     CPU, CUDA, MPS, MTIA, XPU: tanh_out
+    LGGPU: tanh_out_lggpu
     SparseCPU, SparseCUDA, SparseMPS, SparseXPU: tanh_sparse_out
     SparseCsrCPU, SparseCsrCUDA, SparseCsrMeta, SparseCsrXPU: tanh_sparse_csr_out
   tags: pointwise
@@ -6372,6 +6427,9 @@
 
 - func: _has_compatible_shallow_copy_type(Tensor self, Tensor from) -> bool
   variants: function
+  dispatch:
+    CompositeImplicitAutograd: _has_compatible_shallow_copy_type
+    LGGPU: _has_compatible_shallow_copy_type_lggpu
 
 - func: _unique(Tensor self, bool sorted=True, bool return_inverse=False) -> (Tensor, Tensor)
   variants: function
@@ -6966,6 +7024,7 @@
     CPU, CUDA, MPS, XPU: sub_out
     MTIA: sub_out_mtia
     SparseCPU, SparseCUDA, SparseMPS, SparseXPU: sub_out_sparse
+    LGGPU: sub_out_lggpu
   tags: pointwise
 
 - func: sub.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor
@@ -6976,6 +7035,7 @@
     SparseCPU, SparseCUDA, SparseMPS, SparseXPU: sub_sparse
     ZeroTensor: sub_zerotensor
     Meta: sub_Tensor_meta
+    LGGPU: sub_lggpu
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: NestedTensor_sub_Tensor
   tags: [core, pointwise]
 
@@ -6993,6 +7053,7 @@
   variants: function, method
   dispatch:
     CompositeExplicitAutograd: sub
+    LGGPU: sub_scalar_lggpu
   tags: [core, pointwise]
 
 - func: sub_.Scalar(Tensor(a!) self, Scalar other, Scalar alpha=1) -> Tensor(a!)
@@ -7111,6 +7172,7 @@
     SparseMPS: addmm_sparse_dense_mps
     SparseXPU: addmm_sparse_dense_xpu
     SparseCsrCPU, SparseCsrCUDA, SparseCsrMeta, SparseCsrXPU: addmm_sparse_compressed_dense
+    LGGPU: addmm_lggpu
   tags: core
 
 - func: addmm.dtype(Tensor self, Tensor mat1, Tensor mat2, ScalarType out_dtype, *, Scalar beta=1, Scalar alpha=1) -> Tensor
@@ -7987,6 +8049,7 @@
     CUDA: _local_scalar_dense_cuda
     MPS: _local_scalar_dense_mps
     XPU: _local_scalar_dense_xpu
+    LGGPU: _local_scalar_dense_lggpu
   variants: function
 
 # MPS LSTM implementation
@@ -8113,6 +8176,7 @@
   device_guard: False
   dispatch:
     CPU, CUDA, Meta, MPS, XPU: set_
+    LGGPU: set_source_Storage_lggpu_
   autogen: set.source_Storage, set.source_Storage_out
   tags: inplace_view
 
@@ -8126,6 +8190,7 @@
     CUDA: set_storage_cuda_
     MPS: set_storage_mps_
     XPU: set_storage_xpu_
+    LGGPU: set_storage_lggpu_
     QuantizedCPU, QuantizedCUDA: set_storage_quantized_
   autogen: set.source_Storage_storage_offset, set.source_Storage_storage_offset_out
   tags: inplace_view
@@ -8144,6 +8209,7 @@
   device_guard: False
   dispatch:
     CPU, CUDA, Meta, MPS, XPU: set_tensor_
+    LGGPU: set_tensor_lggpu_
   autogen: set.source_Tensor, set.source_Tensor_out
   tags: inplace_view
 
@@ -8268,6 +8334,7 @@
   device_guard: False
   dispatch:
     CPU, CUDA, QuantizedCPU, QuantizedCUDA, MPS, MTIA, XPU: view
+    LGGPU: view_lggpu
     Meta, ZeroTensor: view_symint
     MkldnnCPU: mkldnn_view
     NestedTensorCPU, NestedTensorHPU, NestedTensorCUDA, NestedTensorXPU: view_nested
@@ -8307,10 +8374,13 @@
     CUDA: index_add_cuda_out
     MPS: index_add_mps_out
     XPU: index_add_xpu_out
+    LGGPU: index_add_out_lggpu
 
 - func: index_add_(Tensor(a!) self, int dim, Tensor index, Tensor source, *, Scalar alpha=1) -> Tensor(a!)
   structured_delegate: index_add.out
   variants: method
+  dispatch:
+    LGGPU: index_add_inplace_lggpu
 
 - func: index_add(Tensor self, int dim, Tensor index, Tensor source, *, Scalar alpha=1) -> Tensor
   structured_delegate: index_add.out
@@ -9373,6 +9443,7 @@
     QuantizedCPU: index_select_quantized_cpu_
     CUDA: index_select_cuda
     QuantizedCUDA: index_select_quantized_cuda
+    LGGPU: index_select_lggpu
     SparseCPU: index_select_sparse_cpu
     SparseCUDA: index_select_sparse_cuda
     SparseMPS: index_select_sparse_mps
@@ -12122,11 +12193,14 @@
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: elu_out
+    LGGPU: elu_out_lggpu
 
 - func: elu(Tensor self, Scalar alpha=1, Scalar scale=1, Scalar input_scale=1) -> Tensor
   structured_delegate: elu.out
   device_check: NoCheck   # TensorIterator
   python_module: nn
+  dispatch:
+    LGGPU: elu_lggpu
   tags: [core, pointwise]
 
 - func: elu_backward.grad_input(Tensor grad_output, Scalar alpha, Scalar scale, Scalar input_scale, bool is_result, Tensor self_or_result, *, Tensor(a!) grad_input) -> Tensor(a!)
@@ -12144,6 +12218,8 @@
   structured_delegate: elu.out
   device_check: NoCheck   # TensorIterator
   python_module: nn
+  dispatch:
+    LGGPU: elu_inplace_lggpu
   tags: pointwise
 
 - func: glu.out(Tensor self, int dim=-1, *, Tensor(a!) out) -> Tensor(a!)
@@ -12194,6 +12270,7 @@
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: hardsigmoid_out
+    LGGPU: hardsigmoid_out_lggpu
     QuantizedCPU: hardsigmoid_out_quantized_cpu
 
 - func: hardsigmoid(Tensor self) -> Tensor
@@ -12201,6 +12278,7 @@
   device_check: NoCheck   # TensorIterator
   python_module: nn
   dispatch:
+    LGGPU: hardsigmoid_lggpu
     QuantizedCPU: hardsigmoid_quantized_cpu
   tags: pointwise
 
@@ -12208,6 +12286,8 @@
   structured_delegate: hardsigmoid.out
   device_check: NoCheck   # TensorIterator
   python_module: nn
+  dispatch:
+    LGGPU: hardsigmoid_inplace_lggpu
   tags: pointwise
 
 - func: hardsigmoid_backward.grad_input(Tensor grad_output, Tensor self, *, Tensor(a!) grad_input) -> Tensor(a!)
@@ -12226,6 +12306,7 @@
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: hardtanh_out
+    LGGPU: hardtanh_out_lggpu
     QuantizedCPU: hardtanh_out_quantized_cpu
 
 - func: hardtanh(Tensor self, Scalar min_val=-1, Scalar max_val=1) -> Tensor
@@ -12233,6 +12314,7 @@
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: hardtanh
+    LGGPU: hardtanh_lggpu
     QuantizedCPU: hardtanh_quantized_cpu
   tags: [pointwise, core]
 
@@ -12251,6 +12333,7 @@
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: hardtanh_
+    LGGPU: hardtanh_inplace_lggpu
     QuantizedCPU: hardtanh_quantized_cpu_
   tags: pointwise
 
@@ -12259,18 +12342,21 @@
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: hardswish_out
+    LGGPU: hardswish_out_lggpu
 
 - func: hardswish(Tensor self) -> Tensor
   device_check: NoCheck   # TensorIterator
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: hardswish
+    LGGPU: hardswish_lggpu
 
 - func: hardswish_(Tensor(a!) self) -> Tensor(a!)
   device_check: NoCheck   # TensorIterator
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: hardswish_
+    LGGPU: hardswish_inplace_lggpu
 
 - func: hardswish_backward(Tensor grad_output, Tensor self) -> Tensor
   python_module: nn
@@ -12285,6 +12371,7 @@
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: leaky_relu_out
+    LGGPU: leaky_relu_out_lggpu
     QuantizedCPU: leaky_relu_out_quantized_cpu
 
 - func: leaky_relu(Tensor self, Scalar negative_slope=0.01) -> Tensor
@@ -12292,6 +12379,7 @@
   device_check: NoCheck   # TensorIterator
   python_module: nn
   dispatch:
+    LGGPU: leaky_relu_lggpu
     QuantizedCPU: leaky_relu_quantized_cpu
   tags: [core, pointwise]
 
@@ -12311,6 +12399,7 @@
   device_check: NoCheck   # TensorIterator
   python_module: nn
   dispatch:
+    LGGPU: leaky_relu_inplace_lggpu
     QuantizedCPU: leaky_relu_quantized_cpu_
   tags: pointwise
 
@@ -12394,11 +12483,14 @@
   python_module: nn
   dispatch:
     CPU, CUDA, MPS, XPU: softplus_out
+    LGGPU: softplus_out_lggpu
 
 - func: softplus(Tensor self, Scalar beta=1, Scalar threshold=20) -> Tensor
   structured_delegate: softplus.out
   device_check: NoCheck   # TensorIterator
   python_module: nn
+  dispatch:
+    LGGPU: softplus_lggpu
   tags: pointwise
 
 - func: softplus_backward.grad_input(Tensor grad_output, Tensor self, Scalar beta, Scalar threshold, *, Tensor(a!) grad_input) -> Tensor(a!)
@@ -13305,6 +13397,7 @@
     CUDA: upsample_nearest2d_out_cuda
     MPS: upsample_nearest2d_out_mps
     XPU: upsample_nearest2d_out_xpu
+    LGGPU: upsample_nearest2d_out_lggpu
 
 - func: _upsample_nearest_exact2d.out(Tensor self, SymInt[2] output_size, float? scales_h=None, float? scales_w=None, *, Tensor(a!) out) -> Tensor(a!)
   python_module: nn
@@ -13320,6 +13413,7 @@
   structured_delegate: upsample_nearest2d.out
   dispatch:
     QuantizedCPU: upsample_nearest2d_quantized_cpu
+    LGGPU: upsample_nearest2d_lggpu
 
 - func: _upsample_nearest_exact2d(Tensor self, SymInt[2] output_size, float? scales_h=None, float? scales_w=None) -> Tensor
   python_module: nn
@@ -15335,6 +15429,9 @@
 - func: scaled_dot_product_attention(Tensor query, Tensor key, Tensor value, Tensor? attn_mask=None, float dropout_p=0.0, bool is_causal=False, *, float? scale=None, bool enable_gqa=False) -> Tensor
   python_module: nn
   variants: function
+  dispatch:
+    CompositeImplicitAutograd: scaled_dot_product_attention
+    LGGPU: scaled_dot_product_attention_lggpu
   autogen: scaled_dot_product_attention.out
   tags: nondeterministic_seeded
 
@@ -16312,6 +16409,7 @@
     CUDA: _fused_adamw_kernel_cuda_
     MPS: _fused_adamw_kernel_mps_
     XPU: _fused_adamw_kernel_xpu_
+    LGGPU: _fused_adamw_lggpu_
   autogen: _fused_adamw, _fused_adamw.out
 
 - func: _fused_adamw_.tensor_lr(Tensor(a!)[] self, Tensor(b!)[] grads, Tensor(c!)[] exp_avgs, Tensor(d!)[] exp_avg_sqs, Tensor(e!)[] max_exp_avg_sqs, Tensor[] state_steps, *, Tensor lr, float beta1, float beta2, float weight_decay, float eps, bool amsgrad, bool maximize, Tensor? grad_scale=None, Tensor? found_inf=None) -> ()
@@ -16334,6 +16432,7 @@
     CUDA: _fused_sgd_kernel_cuda_
     MPS: _fused_sgd_kernel_mps_
     XPU: _fused_sgd_kernel_xpu_
+    LGGPU: _fused_sgd_lggpu_
   autogen: _fused_sgd, _fused_sgd.out
 
 - func: _fused_sgd_.tensor_lr(Tensor(a!)[] self, Tensor(b!)[] grads, Tensor(c!)[] momentum_buffer_list, *, float weight_decay, float momentum, Tensor lr, float dampening, bool nesterov, bool maximize, bool is_first_step, Tensor? grad_scale=None, Tensor? found_inf=None) -> ()
