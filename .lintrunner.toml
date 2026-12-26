@@ -87,6 +87,13 @@ include_patterns = [
     'torch/headeronly/**/*.h',
     'test/cpp/**/*.h',
     'test/cpp/**/*.cpp',
+    'c10/lggpu/**/*.c',
+    'aten/src/ATen/lggpu/**/*.h',
+    'aten/src/ATen/lggpu/**/*.cpp',
+    'aten/src/ATen/native/lggpu/**/*.h',
+    'aten/src/ATen/native/lggpu/**/*.cpp',
+    'torch/csrc/lggpu/**/*.h',
+    'torch/csrc/lggpu/**/*.cpp',
 ]
 exclude_patterns = [
     'aten/src/ATen/native/mps/kernels/Quantized.metal',

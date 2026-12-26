@@ -1,0 +1,9 @@
+# Warnings from OUR translation units (csrc/lggpu_backend.cpp and
+# csrc/lggpu_uma_ops.cpp) that the build tolerates.  The build script fails
+# when the count goes above this number; upgrade the ratchet deliberately when
+# a new warning is understood, never to silence it.  Upstream ATen/header
+# warnings are filtered out and do not count.
+#
+# Measured 2026-11-30 with -Wall -Wextra (work/torch-lg200-code-review-20261130.md
+# section 2.5): 3, all in lggpu_backend.cpp.  Those 3 are fixed, so 0.
+0
