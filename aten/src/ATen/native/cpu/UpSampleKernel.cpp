@@ -10,6 +10,9 @@
 #include <c10/util/irange.h>
 #include <ATen/native/cpu/UpSampleKernelAVXAntialias.h>
 #include <ATen/native/cpu/UpSampleKernelNEONAntialias.h>
+#if defined(CPU_CAPABILITY_LASX) || defined(CPU_CAPABILITY_LSX)
+#include <ATen/native/cpu/UpSampleKernelLoongArch.h>
+#endif
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -1961,6 +1964,11 @@ void upsample_nearest2d_kernel_impl(
     const Tensor& input,
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
+#if defined(CPU_CAPABILITY_LASX) || defined(CPU_CAPABILITY_LSX)
+  if (maybe_upsample_nearest2d_loongarch(output, input, scales_h, scales_w)) {
+    return;
+  }
+#endif
   if (_use_channels_last_kernel_2d(output, input)) {
     AT_DISPATCH_FLOATING_TYPES_AND3(kByte, kBFloat16, kHalf,
         input.scalar_type(), "upsample_nearest2d_channels_last", [&] {
