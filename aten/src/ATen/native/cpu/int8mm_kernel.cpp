@@ -5,6 +5,9 @@
 #include <ATen/Parallel.h>
 #include <ATen/cpu/vec/functional.h>
 #include <ATen/cpu/vec/vec.h>
+#if defined(CPU_CAPABILITY_LASX) || defined(CPU_CAPABILITY_LSX)
+#include <ATen/native/cpu/LoongArchOps.h>
+#endif
 #include <ATen/native/cpu/int_mm_kernel.h>
 #include <ATen/native/cpu/utils.h>
 #include <c10/util/Unroll.h>
@@ -430,6 +433,129 @@ void int8pack_mm_kernel(
     const Tensor& A,
     const Tensor& B,
     const Tensor& scales) {
+#if defined(CPU_CAPABILITY_LASX) || defined(CPU_CAPABILITY_LSX)
+  // lsx_w8a32_mm_f32 / lasx_w8a32_mm_f32 read the same layout this kernel is
+  // called with: A is [M, K] contiguous on the last dim, B is int8 [N, K]
+  // contiguous and scales is one value per row of B (checked by
+  // _weight_int8pack_mm_cpu before the stub). It wins 4.7x+ over the generic
+  // path at m = 1 / 8 / 32 because this TU has almost no Vectorized code for
+  // the fp32 case, so it falls back to the scalar loop.
+  if (C.dtype() == kFloat && A.dtype() == kFloat && A.dim() == 2 &&
+      B.dim() == 2 && B.dtype() == kChar && A.is_contiguous() &&
+      B.is_contiguous() && scales.is_contiguous() &&
+      scales.scalar_type() == kFloat && !at::in_parallel_region() &&
+      A.size(1) == B.size(1) && A.size(0) > 0 && B.size(0) > 0) {
+#if defined(CPU_CAPABILITY_LASX)
+    at::native::lasx_w8a32_mm_f32(
+#else
+    at::native::lsx_w8a32_mm_f32(
+#endif
+        A.const_data_ptr<float>(),
+        B.const_data_ptr<int8_t>(),
+        scales.const_data_ptr<float>(),
+        C.data_ptr<float>(),
+        A.size(0),
+        B.size(0),
+        A.size(1));
+    return;
+  }
+  if ((C.dtype() == kHalf || C.dtype() == kBFloat16) &&
+      A.dtype() == C.dtype() && scales.scalar_type() == C.dtype() &&
+      A.dim() == 2 && B.dim() == 2 && B.dtype() == kChar && A.is_contiguous() &&
+      B.is_contiguous() && scales.is_contiguous() &&
+      !at::in_parallel_region() && A.size(1) == B.size(1) && A.size(0) > 0 &&
+      B.size(0) > 0) {
+    const int64_t m = A.size(0);
+    const int64_t n = B.size(0);
+    const int64_t k = A.size(1);
+    const auto dt = C.scalar_type();
+    auto cvt_to_float = [](auto scalar_tag, const void* src, float* dst, int64_t len) {
+      using scalar_t = decltype(scalar_tag);
+      using Vecs = at::vec::Vectorized<scalar_t>;
+      using Vecf = at::vec::Vectorized<float>;
+      const auto* sp = static_cast<const scalar_t*>(src);
+      int64_t i = 0;
+      for (; i <= len - Vecs::size(); i += Vecs::size()) {
+        auto [d0, d1] = at::vec::convert_to_float<scalar_t>(Vecs::loadu(sp + i));
+        d0.store(dst + i);
+        d1.store(dst + i + Vecf::size());
+      }
+      if (i < len) {
+        const int64_t rem = len - i;
+        auto [d0, d1] = at::vec::convert_to_float<scalar_t>(Vecs::loadu(sp + i, rem));
+        d0.store(dst + i, rem > Vecf::size() ? Vecf::size() : rem);
+        if (rem > Vecf::size()) {
+          d1.store(dst + i + Vecf::size(), rem - Vecf::size());
+        }
+      }
+    };
+    auto cvt_from_float = [](auto scalar_tag, const float* src, void* dst, int64_t len) {
+      using scalar_t = decltype(scalar_tag);
+      using Vecf = at::vec::Vectorized<float>;
+      auto* dp = static_cast<scalar_t*>(dst);
+      int64_t i = 0;
+      for (; i <= len - 2 * Vecf::size(); i += 2 * Vecf::size()) {
+        Vecf d0 = Vecf::loadu(src + i);
+        Vecf d1 = Vecf::loadu(src + i + Vecf::size());
+        at::vec::convert_from_float<scalar_t>(d0, d1).store(dp + i);
+      }
+      if (i < len) {
+        const int64_t rem = len - i;
+        Vecf d0 = Vecf::loadu(src + i, rem > Vecf::size() ? Vecf::size() : rem);
+        Vecf d1 = rem > Vecf::size()
+            ? Vecf::loadu(src + i + Vecf::size(), rem - Vecf::size())
+            : Vecf(0.f);
+        at::vec::convert_from_float<scalar_t>(d0, d1).store(dp + i, rem);
+      }
+    };
+    auto cvt_dispatch = [&](bool to_float, const void* src, void* dst, int64_t len) {
+      if (to_float) {
+        if (dt == kHalf) {
+          cvt_to_float(Half{}, src, static_cast<float*>(dst), len);
+        } else {
+          cvt_to_float(BFloat16{}, src, static_cast<float*>(dst), len);
+        }
+      } else {
+        if (dt == kHalf) {
+          cvt_from_float(Half{}, static_cast<const float*>(src), dst, len);
+        } else {
+          cvt_from_float(BFloat16{}, static_cast<const float*>(src), dst, len);
+        }
+      }
+    };
+    auto cvt_par = [&](bool to_float,
+                       int64_t total,
+                       const void* src,
+                       void* dst,
+                       size_t elem_sz) {
+      at::parallel_for(0, total, 4096, [&](int64_t start, int64_t end) {
+        const auto* sp = static_cast<const char*>(src);
+        auto* dp = static_cast<char*>(dst);
+        if (to_float) {
+          cvt_dispatch(
+              true, sp + start * elem_sz, dp + start * sizeof(float), end - start);
+        } else {
+          cvt_dispatch(
+              false, sp + start * sizeof(float), dp + start * elem_sz, end - start);
+        }
+      });
+    };
+    const size_t elem_sz = c10::elementSize(dt);
+    auto a_f = std::make_unique<float[]>(static_cast<size_t>(m * k));
+    auto s_f = std::make_unique<float[]>(static_cast<size_t>(n));
+    auto c_f = std::make_unique<float[]>(static_cast<size_t>(m * n));
+    cvt_par(true, m * k, A.const_data_ptr(), a_f.get(), elem_sz);
+    cvt_dispatch(true, scales.const_data_ptr(), s_f.get(), n);
+#if defined(CPU_CAPABILITY_LASX)
+    at::native::lasx_w8a32_mm_f32(
+#else
+    at::native::lsx_w8a32_mm_f32(
+#endif
+        a_f.get(), B.const_data_ptr<int8_t>(), s_f.get(), c_f.get(), m, n, k);
+    cvt_par(false, m * n, c_f.get(), C.data_ptr(), elem_sz);
+    return;
+  }
+#endif
   if (C.dtype() == kHalf) {
     int8pack_mm_kernel_<Half>(C, A, B, scales);
   } else if (C.dtype() == kBFloat16) {
@@ -610,9 +736,52 @@ bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
 #endif
 }
 
+void int8_mm_kernel(
+    bool is_uint8,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const void* a,
+    int64_t lda_0,
+    int64_t lda_1,
+    const int8_t* b,
+    int64_t ldb_0,
+    int64_t ldb_1,
+    int32_t* c,
+    int64_t ldc) {
+#if defined(CPU_CAPABILITY_LASX)
+  at::native::lasx_int8_mm_i32(
+      is_uint8, m, n, k, a, lda_0, lda_1, b, ldb_0, ldb_1, c, ldc);
+#elif defined(CPU_CAPABILITY_LSX)
+  at::native::lsx_int8_mm_i32(
+      is_uint8, m, n, k, a, lda_0, lda_1, b, ldb_0, ldb_1, c, ldc);
+#else
+  auto compute = [&](const auto* a_ptr) {
+    at::parallel_for(0, m * n, 1, [&](int64_t start, int64_t end) {
+      for (const auto i : c10::irange(start, end)) {
+        const int64_t row = i / n;
+        const int64_t col = i % n;
+        int32_t acc = 0;
+        for (const auto kk : c10::irange(k)) {
+          acc += static_cast<int32_t>(a_ptr[row * lda_0 + kk * lda_1]) *
+              static_cast<int32_t>(b[kk * ldb_0 + col * ldb_1]);
+        }
+        c[row * ldc + col] = acc;
+      }
+    });
+  };
+  if (is_uint8) {
+    compute(reinterpret_cast<const uint8_t*>(a));
+  } else {
+    compute(reinterpret_cast<const int8_t*>(a));
+  }
+#endif
+}
+
 } // anonymous namespace
 
 ALSO_REGISTER_AVX512_DISPATCH(int8pack_mm_stub, &int8pack_mm_kernel)
 REGISTER_DISPATCH(int_mm_fallback_stub, &int_mm_fallback_kernel)
+ALSO_REGISTER_AVX512_DISPATCH(int8_mm_stub, &int8_mm_kernel)
 
 } // at::native

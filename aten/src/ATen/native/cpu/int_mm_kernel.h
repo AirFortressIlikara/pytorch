@@ -32,6 +32,10 @@ DECLARE_DISPATCH(int4pack_mm_fn, int4pack_mm_stub)
 DECLARE_DISPATCH(int8pack_mm_fn, int8pack_mm_stub)
 using int_mm_fallback_fn = bool (*)(const Tensor&, const Tensor&, Tensor&);
 DECLARE_DISPATCH(int_mm_fallback_fn, int_mm_fallback_stub)
+using int8_mm_fn = void (*)(
+    bool, int64_t, int64_t, int64_t, const void*, int64_t, int64_t,
+    const int8_t*, int64_t, int64_t, int32_t*, int64_t);
+DECLARE_DISPATCH(int8_mm_fn, int8_mm_stub)
 DECLARE_DISPATCH(
     dyn_quant_pack_4bit_weight_fn,
     dyn_quant_pack_4bit_weight_stub)

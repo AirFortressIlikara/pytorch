@@ -6,6 +6,12 @@
 #include <ATen/Parallel.h>
 #include <ATen/cpu/vec/functional.h>
 #include <ATen/cpu/vec/vec.h>
+#if defined(CPU_CAPABILITY_LSX) || defined(CPU_CAPABILITY_LASX)
+#include <lsxintrin.h>
+#endif
+#if defined(CPU_CAPABILITY_LASX)
+#include <lasxintrin.h>
+#endif
 #include <ATen/native/cpu/int_mm_kernel.h>
 #include <ATen/native/cpu/utils.h>
 #include <cmath>
@@ -521,6 +527,106 @@ inline float convert_int4_to_float(const uint8_t* b, int n) {
   return lut[index];
 }
 
+#if defined(CPU_CAPABILITY_LASX) || defined(CPU_CAPABILITY_LSX)
+inline void unpack_int4_16cols_f32(
+    const uint8_t* bp,
+    vec::Vectorized<float>* dst) {
+  uint64_t raw = 0;
+  std::memcpy(&raw, bp, sizeof(raw));
+  const __m128i vb = __lsx_vreplgr2vr_d(static_cast<long>(raw));
+  const __m128i m0f = __lsx_vreplgr2vr_b(0x0f);
+  const __m128i c8 = __lsx_vreplgr2vr_b(8);
+  const __m128i lo = __lsx_vsub_b(__lsx_vand_v(vb, m0f), c8);
+  const __m128i hi = __lsx_vsub_b(__lsx_vsrli_b(vb, 4), c8);
+  const __m128i i8 = __lsx_vilvl_b(hi, lo);
+  const __m128i lo_h = __lsx_vsllwil_h_b(i8, 0);
+  const __m128i hi_h = __lsx_vexth_h_b(i8);
+  const __m128 w0 = __lsx_vffint_s_w(__lsx_vsllwil_w_h(lo_h, 0));
+  const __m128 w1 = __lsx_vffint_s_w(__lsx_vexth_w_h(lo_h));
+  const __m128 w2 = __lsx_vffint_s_w(__lsx_vsllwil_w_h(hi_h, 0));
+  const __m128 w3 = __lsx_vffint_s_w(__lsx_vexth_w_h(hi_h));
+#if defined(CPU_CAPABILITY_LASX)
+  alignas(32) __m128 p0[2] = {w0, w1};
+  alignas(32) __m128 p1[2] = {w2, w3};
+  dst[0] = vec::Vectorized<float>((__m256)__lasx_xvld(p0, 0));
+  dst[1] = vec::Vectorized<float>((__m256)__lasx_xvld(p1, 0));
+#else
+  dst[0] = vec::Vectorized<float>(w0);
+  dst[1] = vec::Vectorized<float>(w1);
+  dst[2] = vec::Vectorized<float>(w2);
+  dst[3] = vec::Vectorized<float>(w3);
+#endif
+}
+
+template <int BLOCK_M, int BLOCK_N, typename T>
+inline void tinygemm_kernel(
+    const T* RESTRICT A,
+    const uint8_t* RESTRICT B,
+    const T* RESTRICT ScaleAndZeros,
+    T* RESTRICT C,
+    int lda,
+    int ldb,
+    int ldc,
+    int K,
+    int BLOCK_K) {
+  constexpr int V = vec::Vectorized<float>::size();
+  constexpr int NV = BLOCK_N / V;
+  constexpr int CHUNKS16 = BLOCK_N / 16;
+  constexpr int VEC_PER_16 = 16 / V;
+
+  vec::Vectorized<float> acc[BLOCK_M][NV];
+  for (int m = 0; m < BLOCK_M; ++m) {
+    for (int v = 0; v < NV; ++v) {
+      acc[m][v] = vec::Vectorized<float>(0.0f);
+    }
+  }
+
+  for (int kb = 0; kb < K; kb += BLOCK_K) {
+    const int k_end = std::min(K, kb + BLOCK_K);
+    const T* sz = ScaleAndZeros + (kb / BLOCK_K) * ldc * 2;
+    alignas(32) float sc_buf[BLOCK_N];
+    alignas(32) float zp_buf[BLOCK_N];
+    for (int n = 0; n < BLOCK_N; ++n) {
+      sc_buf[n] = static_cast<float>(sz[n * 2]);
+      zp_buf[n] = static_cast<float>(sz[n * 2 + 1]);
+    }
+    vec::Vectorized<float> sc[NV], zp[NV];
+    for (int v = 0; v < NV; ++v) {
+      sc[v] = vec::Vectorized<float>::loadu(sc_buf + v * V);
+      zp[v] = vec::Vectorized<float>::loadu(zp_buf + v * V);
+    }
+
+    for (int k = kb; k < k_end; ++k) {
+      vec::Vectorized<float> av[BLOCK_M];
+      for (int m = 0; m < BLOCK_M; ++m) {
+        av[m] = vec::Vectorized<float>(static_cast<float>(A[m * lda + k]));
+      }
+      const uint8_t* bk = B + k * ldb;
+      for (int c16 = 0; c16 < CHUNKS16; ++c16) {
+        vec::Vectorized<float> wv[VEC_PER_16];
+        unpack_int4_16cols_f32(bk + c16 * 8, wv);
+        for (int s = 0; s < VEC_PER_16; ++s) {
+          const int v = c16 * VEC_PER_16 + s;
+          const auto bv = vec::fmadd(wv[s], sc[v], zp[v]);
+          for (int m = 0; m < BLOCK_M; ++m) {
+            acc[m][v] = vec::fmadd(av[m], bv, acc[m][v]);
+          }
+        }
+      }
+    }
+  }
+
+  for (int m = 0; m < BLOCK_M; ++m) {
+    alignas(32) float out_buf[BLOCK_N];
+    for (int v = 0; v < NV; ++v) {
+      acc[m][v].store(out_buf + v * V);
+    }
+    for (int n = 0; n < BLOCK_N; ++n) {
+      C[m * ldc + n] = static_cast<T>(out_buf[n]);
+    }
+  }
+}
+#else
 // non-vectorized version
 template <int BLOCK_M, int BLOCK_N, typename T>
 inline void tinygemm_kernel(
@@ -551,8 +657,8 @@ inline void tinygemm_kernel(
     }
   }
 }
+#endif // defined(CPU_CAPABILITY_LASX) || defined(CPU_CAPABILITY_LSX)
 #endif // !defined(C10_MOBILE) && defined(__aarch64__)
-
 
 #define LAUNCH_TINYGEMM_KERNEL(MB_SIZE, NB_SIZE)                 \
   tinygemm_kernel<MB_SIZE, NB_SIZE>(                             \
