@@ -13,3 +13,7 @@
 #include <ATen/cpu/vec/vec128/zarch/vec128_zarch.h>
 // clang-format on
 #endif
+
+#if defined(CPU_CAPABILITY_LSX)
+#include <ATen/cpu/vec/vec128/lsx/vec128_lsx.h>
+#endif

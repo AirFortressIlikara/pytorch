@@ -29,6 +29,15 @@
 /* GCC-compatible compiler, targeting ARM with SVE */
 #include <arm_sve.h>
 #endif
+#elif defined(__loongarch__) && \
+    (defined(__loongarch_sx) || defined(__loongarch_asx))
+/* GCC-compatible compiler, targeting LoongArch with LSX/LASX */
+#if defined(__loongarch_sx)
+#include <lsxintrin.h>
+#endif
+#if defined(__loongarch_asx)
+#include <lasxintrin.h>
+#endif
 #elif defined(__GNUC__) && defined(__IWMMXT__)
 /* GCC-compatible compiler, targeting ARM with WMMX */
 #include <mmintrin.h>
