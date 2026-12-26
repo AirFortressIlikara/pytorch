@@ -64,6 +64,9 @@ enum class CPUCapability {
   VSX = 1,
 #elif defined(HAVE_ZVECTOR_CPU_DEFINITION)
   ZVECTOR = 1,
+#elif defined(HAVE_LSX_CPU_DEFINITION) || defined(HAVE_LASX_CPU_DEFINITION)
+  LSX = 1,
+  LASX = 2,
 #elif defined(HAVE_SVE_CPU_DEFINITION)
   SVE256 = 1,
   SVE128 = 2,
@@ -116,6 +119,12 @@ struct TORCH_API DispatchStubImpl {
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
       , void *ZVECTOR
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+      , void *LSX
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+      , void *LASX
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
       , void *SVE128
       , void *SVE256
@@ -138,6 +147,12 @@ struct TORCH_API DispatchStubImpl {
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
     , void *ZVECTOR
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+    , void *LSX
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+    , void *LASX
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
     , void *SVE128
     , void *SVE256
@@ -159,6 +174,12 @@ struct TORCH_API DispatchStubImpl {
 #endif
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
       , void *ZVECTOR
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+      , void *LSX
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+      , void *LASX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
       , void *SVE128
@@ -184,6 +205,12 @@ struct TORCH_API DispatchStubImpl {
 #endif
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
     , void *ZVECTOR
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+    , void *LSX
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+    , void *LASX
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
     , void *SVE128
@@ -251,6 +278,12 @@ private:
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
       , reinterpret_cast<void*>(ZVECTOR)
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+      , reinterpret_cast<void*>(LSX)
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+      , reinterpret_cast<void*>(LASX)
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
       , reinterpret_cast<void*>(SVE128)
       , reinterpret_cast<void*>(SVE256)
@@ -311,6 +344,12 @@ public:
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
       , reinterpret_cast<void*>(ZVECTOR)
 #endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+      , reinterpret_cast<void*>(LSX)
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+      , reinterpret_cast<void*>(LASX)
+#endif
 #ifdef HAVE_SVE_CPU_DEFINITION
       , reinterpret_cast<void*>(SVE128)
       , reinterpret_cast<void*>(SVE256)
@@ -334,6 +373,12 @@ public:
 #endif
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
   static TORCH_API FnPtr ZVECTOR;
+#endif
+#ifdef HAVE_LSX_CPU_DEFINITION
+  static TORCH_API FnPtr LSX;
+#endif
+#ifdef HAVE_LASX_CPU_DEFINITION
+  static TORCH_API FnPtr LASX;
 #endif
 #ifdef HAVE_SVE_CPU_DEFINITION
   static TORCH_API FnPtr SVE128;
@@ -440,6 +485,18 @@ struct RegisterPRIVATEUSE1Dispatch {
 #define REGISTER_ZVECTOR_DISPATCH(name, fn)
 #endif
 
+#ifdef HAVE_LSX_CPU_DEFINITION
+#define REGISTER_LSX_DISPATCH(name, fn) REGISTER_ARCH_DISPATCH(name, LSX, fn)
+#else
+#define REGISTER_LSX_DISPATCH(name, fn)
+#endif
+
+#ifdef HAVE_LASX_CPU_DEFINITION
+#define REGISTER_LASX_DISPATCH(name, fn) REGISTER_ARCH_DISPATCH(name, LASX, fn)
+#else
+#define REGISTER_LASX_DISPATCH(name, fn)
+#endif
+
 #ifdef HAVE_SVE_CPU_DEFINITION
 #define REGISTER_SVE128_DISPATCH(name, fn) REGISTER_ARCH_DISPATCH(name, SVE128, fn)
 #define REGISTER_SVE256_DISPATCH(name, fn) REGISTER_ARCH_DISPATCH(name, SVE256, fn)
@@ -456,6 +513,8 @@ struct RegisterPRIVATEUSE1Dispatch {
   REGISTER_AVX2_DISPATCH(name, fn)                                             \
   REGISTER_VSX_DISPATCH(name, fn)                                              \
   REGISTER_ZVECTOR_DISPATCH(name, fn)                                          \
+  REGISTER_LSX_DISPATCH(name, fn)                                              \
+  REGISTER_LASX_DISPATCH(name, fn)                                             \
   REGISTER_SVE128_DISPATCH(name, fn)                                           \
   REGISTER_SVE256_DISPATCH(name, fn)
 

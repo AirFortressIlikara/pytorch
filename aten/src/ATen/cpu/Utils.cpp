@@ -1,5 +1,5 @@
 #include <ATen/cpu/Utils.h>
-#if !defined(__s390x__ ) && !defined(__powerpc__)
+#if !defined(__s390x__) && !defined(__powerpc__)
 #include <cpuinfo.h>
 #endif
 #if defined(__linux__)
@@ -20,6 +20,8 @@ static constexpr const char* get_cpu_architecture() {
   return "s390x";
 #elif defined(__riscv) && (__riscv_xlen == 64)
   return "riscv64";
+#elif defined(__loongarch__) && (__loongarch_grlen == 64)
+  return "loongarch64";
 #else
   return "unknown";
 #endif
@@ -162,6 +164,9 @@ std::unordered_map<std::string, c10::IValue> get_cpu_capabilities() {
     capabilities["sme_max_length"] =
         static_cast<int64_t>(cpuinfo_get_max_arm_sme_length());
   }
+#elif defined(__loongarch__)
+  capabilities["lsx"] = cpuinfo_has_loongarch_lsx();
+  capabilities["lasx"] = cpuinfo_has_loongarch_lasx();
 #endif
 
 #elif defined(__s390x__)

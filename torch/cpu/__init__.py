@@ -61,6 +61,9 @@ def get_capabilities() -> Mapping[str, Any]:
         - SME: sme, sme2, sme_max_length (when supported)
         - Other: atomics, fhm, rdm, crc32, aes, sha1, sha2, pmull
 
+    For LoongArch64:
+        - SIMD: lsx, lasx
+
     Common to all architectures:
         - architecture: string identifying the CPU architecture
 
@@ -81,6 +84,16 @@ def get_capabilities() -> Mapping[str, Any]:
 def _is_avx2_supported() -> bool:
     r"""Returns a bool indicating if CPU supports AVX2."""
     return get_capabilities().get("avx2", False)
+
+
+def _is_lsx_supported() -> bool:
+    r"""Returns a bool indicating if CPU supports LSX."""
+    return get_capabilities().get("lsx", False)
+
+
+def _is_lasx_supported() -> bool:
+    r"""Returns a bool indicating if CPU supports LASX."""
+    return get_capabilities().get("lasx", False)
 
 
 def _is_avx512_supported() -> bool:
