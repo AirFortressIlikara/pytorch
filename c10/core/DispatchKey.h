@@ -49,6 +49,7 @@ namespace c10 {
   _(PrivateUse1, extra)                         \
   _(PrivateUse2, extra)                         \
   _(PrivateUse3, extra)                         \
+  _(LGGPU, extra)                               \
   _(Meta, extra)
 
 // WARNING!  If we add a new per-backend functionality key that has higher
@@ -546,12 +547,14 @@ constexpr uint8_t num_functionality_keys =
 constexpr uint8_t num_backends =
     static_cast<uint8_t>(BackendComponent::EndOfBackendKeys);
 
-// Note [No More Than 16 Backends]
-// Search for this note to find places in the code where the "no more than 16
-// backends" invariant is baked in.
+// Note [No More Than 32 Backends]
+// Search for this note to find places in the code where the backend-count
+// invariant is baked in. The backend masks are 32-bit, so up to 32 backends
+// fit; the real ceiling is the 64-bit DispatchKeySet, asserted above as
+// EndOfBackendKeys + EndOfFunctionalityKeys <= 64.
 static_assert(
-    static_cast<uint8_t>(BackendComponent::EndOfBackendKeys) <= 16,
-    "BackendComponent currently only supports <= 16 backends. If we really need to extend this, \
+    static_cast<uint8_t>(BackendComponent::EndOfBackendKeys) <= 32,
+    "BackendComponent currently only supports <= 32 backends. If we really need to extend this, \
 there are a few places where this invariant is baked in");
 
 constexpr uint8_t numPerBackendFunctionalityKeys() {
@@ -571,9 +574,13 @@ constexpr uint16_t num_runtime_entries = num_functionality_keys +
     (numPerBackendFunctionalityKeys() * (num_backends - 1));
 #endif
 
-// See Note [No More Than 16 Backends]
-constexpr uint16_t full_backend_mask =
-    (static_cast<uint16_t>(1) << num_backends) - 1;
+// See Note [No More Than 32 Backends]
+// This must stay 64-bit wide: DispatchKeySet::remove() and operator-() build
+// ~full_backend_mask to clear functionality bits, and a 16- or 32-bit mask
+// would zero the upper half of that complement and silently fail to remove any
+// functionality key above bit 31 (ADInplaceOrView and everything after it).
+constexpr uint64_t full_backend_mask =
+    (static_cast<uint64_t>(1) << num_backends) - 1;
 
 C10_API const char* toString(DispatchKey /*t*/);
 C10_API const char* toString(BackendComponent /*t*/);

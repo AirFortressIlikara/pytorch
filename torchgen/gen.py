@@ -2955,6 +2955,11 @@ def main() -> None:
         action="store_true",
         help="Generate MTIA registration code when set",
     )
+    parser.add_argument(
+        "--lggpu",
+        action="store_true",
+        help="Generate LGGPU registration code when set",
+    )
 
     # TODO: --op-registration-whitelist will be removed when all call-sites
     # for gen.py are moved over to using the operator YAML file for mobile
@@ -3083,6 +3088,19 @@ def main() -> None:
     else:
         ignore_keys.update(XPU_KEYS)
         dispatch_keys[:] = [k for k in dispatch_keys if k not in XPU_KEYS]
+
+    LGGPU_KEYS = {
+        DispatchKey.LGGPU,
+        DispatchKey.SparseLGGPU,
+        DispatchKey.SparseCsrLGGPU,
+        DispatchKey.QuantizedLGGPU,
+        DispatchKey.NestedTensorLGGPU,
+    }
+    if options.lggpu:
+        functions_keys.add(DispatchKey.LGGPU)
+    else:
+        ignore_keys.update(LGGPU_KEYS)
+        dispatch_keys[:] = [k for k in dispatch_keys if k not in LGGPU_KEYS]
 
     if not options.mtia:
         ignore_keys.add(DispatchKey.MTIA)

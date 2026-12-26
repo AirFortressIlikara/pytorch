@@ -67,6 +67,7 @@ enum class Backend {
   Lazy,
   MTIA,
   PrivateUse1,
+  LGGPU,
   NumOptions
 };
 
@@ -144,6 +145,8 @@ inline Backend dispatchKeyToBackend(DispatchKey t) {
   } else if (
       t == DispatchKey::PrivateUse1 || t == DispatchKey::AutogradPrivateUse1) {
     return Backend::PrivateUse1;
+  } else if (t == DispatchKey::LGGPU || t == DispatchKey::AutogradLGGPU) {
+    return Backend::LGGPU;
   } else if (t == DispatchKey::Undefined) {
     return Backend::Undefined;
   } else {
@@ -225,6 +228,8 @@ inline DispatchKey backendToDispatchKey(Backend b) {
       return DispatchKey::MTIA;
     case Backend::PrivateUse1:
       return DispatchKey::PrivateUse1;
+    case Backend::LGGPU:
+      return DispatchKey::LGGPU;
     default:
       TORCH_CHECK(false, "Unknown backend");
   }
@@ -289,6 +294,8 @@ inline DeviceType backendToDeviceType(Backend b) {
     case Backend::SparseCsrPrivateUse1:
     case Backend::QuantizedPrivateUse1:
       return DeviceType::PrivateUse1;
+    case Backend::LGGPU:
+      return DeviceType::LGGPU;
     case Backend::Undefined:
       TORCH_CHECK(false, "Undefined backend is not a valid device type");
     default:
@@ -370,6 +377,8 @@ inline const char* toString(Backend b) {
       return "MTIA";
     case Backend::PrivateUse1:
       return "PrivateUseOne";
+    case Backend::LGGPU:
+      return "LGGPU";
     default:
       return "UNKNOWN_BACKEND";
   }

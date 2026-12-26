@@ -34,6 +34,7 @@ set(C10_USE_ROCM_KERNEL_ASSERT ${USE_ROCM_KERNEL_ASSERT})  # also used in torch/
           core/impl/*.cpp
           mobile/*.cpp
           macros/*.cpp
+          lggpu/*.cpp
           util/*.cpp
         )
   file(GLOB C10_HEADERS CONFIGURE_DEPENDS
@@ -42,6 +43,7 @@ set(C10_USE_ROCM_KERNEL_ASSERT ${USE_ROCM_KERNEL_ASSERT})  # also used in torch/
           core/impl/*.h
           mobile/*.h
           macros/*.h
+          lggpu/*.h
           util/*.h
         )
 if(NOT BUILD_LIBTORCHLESS)
@@ -199,6 +201,10 @@ endif()
 
 if(USE_XPU)
   add_subdirectory(xpu)
+endif()
+
+if(USE_LGGPU)
+  add_subdirectory(lggpu)
 endif()
 
 if(NOT BUILD_LIBTORCHLESS)

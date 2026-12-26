@@ -23,15 +23,15 @@ struct FunctionalityOffsetAndMask {
   // empty constructor shouldn't be used; only needed to initialize
   // the array before populating it.
   FunctionalityOffsetAndMask() = default;
-  FunctionalityOffsetAndMask(uint16_t offset, uint16_t mask)
+  FunctionalityOffsetAndMask(uint16_t offset, uint64_t mask)
       : offset(offset), mask(mask) {}
   // This needs to big enough to cover the size of the operator table.
   uint16_t offset{};
-  // See Note [No More Than 16 Backends]
-  // This mask needs to be big enough to mask all of the backend bits.
-  // We probably don't ever want to have more than 16 backend bits, so uint16_t
-  // should be enough.
-  uint16_t mask{};
+  // See Note [No More Than 32 Backends]
+  // This mask needs to be big enough to mask all of the backend bits, and it is
+  // kept 64-bit wide like c10::full_backend_mask so that ~mask stays a full
+  // complement.
+  uint64_t mask{};
 };
 static_assert(
     c10::num_runtime_entries < 65536,
@@ -162,6 +162,19 @@ C10_ALWAYS_INLINE static const std::
 // python-implementation of the Dispatcher that might be useful in quickly
 // testing out and validating changes. See it at
 // https://github.com/pytorch/pytorch/pull/68743
+
+// Note [DispatchKeySet 64-bit Boundary]
+// Two places consume the sum num_backends + num_functionality_keys directly:
+// DispatchKeySet(FULL) shifts by that sum minus one, and iterator's
+// end_iter_mask_val uses the sum itself (maskTrailingZeros() is only defined up
+// to 64). Both stay inside a uint64_t only while the sum is <= 64, so this is
+// the invariant to watch when adding a backend or a functionality key: the
+// 17th backend plus the current 47 functionality keys already sits exactly on
+// the limit, and one more of either needs a wider DispatchKeySet.
+static_assert(
+    num_backends + num_functionality_keys <= 64,
+    "The backend bits and the functionality bits share one 64-bit word: "
+    "num_backends + num_functionality_keys must stay <= 64");
 
 // An undefined tensor is one with an empty tensor type set.
 class DispatchKeySet final {
@@ -766,6 +779,7 @@ constexpr auto autograd_cuda_ks = DispatchKeySet(DispatchKey::AutogradCUDA);
 constexpr auto autograd_xla_ks = DispatchKeySet(DispatchKey::AutogradXLA);
 constexpr auto autograd_lazy_ks = DispatchKeySet(DispatchKey::AutogradLazy);
 constexpr auto autograd_meta_ks = DispatchKeySet(DispatchKey::AutogradMeta);
+constexpr auto autograd_lggpu_ks = DispatchKeySet(DispatchKey::AutogradLGGPU);
 constexpr auto autograd_mps_ks = DispatchKeySet(DispatchKey::AutogradMPS);
 constexpr auto autograd_hpu_ks = DispatchKeySet(DispatchKey::AutogradHPU);
 constexpr auto autograd_privateuse1_ks =
@@ -803,13 +817,13 @@ constexpr DispatchKeySet backend_functionality_keys =
 
 struct OpTableOffsetAndMask {
   uint16_t offset;
-  uint16_t backend_mask;
+  uint64_t backend_mask;
 };
 
 static_assert(
-    num_backends <= 16,
-    "Right now we expect the number of backends not to exceed 16. In the (unlikely) event"
-    " that this changes, the size of OpTableOffsetAndMask::backend_mask needs to be increased too.");
+    num_backends <= 32,
+    "Right now we expect the number of backends not to exceed 32, which is what "
+    "OpTableOffsetAndMask::backend_mask is sized for.");
 
 // true if t is a backend dispatch key
 C10_API bool isBackendDispatchKey(DispatchKey t);
@@ -852,6 +866,8 @@ inline DispatchKeySet getAutogradRelatedKeySetFromBackend(BackendComponent t) {
       return inplace_or_view_ks | autograd_lazy_ks;
     case BackendComponent::MetaBit:
       return inplace_or_view_ks | autograd_meta_ks;
+    case BackendComponent::LGGPUBit:
+      return inplace_or_view_ks | autograd_lggpu_ks;
     case BackendComponent::MPSBit:
       return inplace_or_view_ks | autograd_mps_ks;
     case BackendComponent::HPUBit:
