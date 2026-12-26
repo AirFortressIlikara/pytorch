@@ -168,6 +168,11 @@ if(INTERN_BUILD_ATEN_OPS)
     set(GEN_XPU_FLAG --xpu)
   endif()
 
+  set(GEN_LGGPU_FLAG)
+  if(USE_LGGPU)
+    set(GEN_LGGPU_FLAG --lggpu)
+  endif()
+
   set(GEN_MTIA_FLAG)
   if(USE_MTIA)
     set(GEN_MTIA_FLAG --mtia)
@@ -250,6 +255,7 @@ if(INTERN_BUILD_ATEN_OPS)
       ${GEN_MPS_FLAG}
       ${GEN_XPU_FLAG}
       ${GEN_MTIA_FLAG}
+      ${GEN_LGGPU_FLAG}
       ${CUSTOM_BUILD_FLAGS}
   )
 
